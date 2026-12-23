@@ -18,8 +18,12 @@ async (page) => {
     if (code === 'EMP010') {
       await page.getByRole('heading', { name: '审计日志', exact: true }).first().waitFor()
     } else {
-      if (await page.getByRole('button', { name: '供应名录', exact: true }).count()) {
-        await page.getByRole('button', { name: '供应名录', exact: true }).click()
+      const expand = page.getByRole('button', { name: '展开侧边栏', exact: true })
+      if (await expand.count()) await expand.click()
+      const tree = page.locator('.sidebar').getByRole('button', { name: '供应商名录', exact: true })
+      if (await tree.getAttribute('aria-expanded') === 'false') await tree.click()
+      if (await page.getByRole('button', { name: '全部供应商', exact: true }).count()) {
+        await page.getByRole('button', { name: '全部供应商', exact: true }).click()
       }
       await page.locator('.supplier-table tbody tr').first().waitFor()
       await page.waitForFunction(() => document.querySelector('.table-wrap[aria-busy="false"]'))
@@ -47,6 +51,7 @@ async (page) => {
       const button = name => page.getByRole('button', { name, exact: true })
       if (code === 'EMP003') {
         assert(await button('新建').count() === 1 && await button('导出').count() === 1, 'Manager actions changed')
+        await button('供应总览').click()
         assert(await page.getByText('预估年采额', { exact: true }).count() === 1, 'Manager amount KPI missing')
       } else if (code === 'EMP008' || code === 'EMP006') {
         assert(await button('新建').count() === 0 && await button('导出').count() === 0, 'Read-only actions changed')
@@ -54,7 +59,7 @@ async (page) => {
       } else if (code === 'EMP001') {
         assert(await button('新建').count() === 0 && await button('导出').count() === 1, 'Chairman actions changed')
       } else {
-        assert(await button('供应名录').count() === 0 && await button('新建').count() === 0, 'Administrator business actions exposed')
+        assert(await button('全部供应商').count() === 0 && await button('新建').count() === 0, 'Administrator business actions exposed')
       }
     }
     results.push('five account menus preserve existing role controls')

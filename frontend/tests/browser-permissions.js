@@ -8,11 +8,17 @@ async (page) => {
   const assert = (condition, message) => { if (!condition) throw new Error(message) }
   async function switchUser(code) {
     if (await page.getByRole('dialog').count()) await page.getByRole('button', { name: '关闭窗口' }).last().click()
-    const next = page.waitForResponse(response => response.url().includes('/api/users') && response.request().headers()['x-user-id'] === code)
-    await page.getByLabel('账号菜单').selectOption(code)
-    await next
+    if (await page.getByLabel('账号菜单').inputValue() !== code) {
+      const next = page.waitForResponse(response => response.url().includes('/api/users') && response.request().headers()['x-user-id'] === code)
+      await page.getByLabel('账号菜单').selectOption(code)
+      await next
+    }
     if (code !== 'EMP010') {
-      if (await button('供应名录').count()) await button('供应名录').click()
+      if (await button('展开侧边栏').count()) await button('展开侧边栏').click()
+      const tree = page.locator('.sidebar').getByRole('button', { name: '供应商名录', exact: true })
+      if (await tree.getAttribute('aria-expanded') === 'false') await tree.click()
+      if (await button('全部供应商').count()) await button('全部供应商').click()
+      await page.waitForFunction(() => document.querySelector('.supplier-panel .table-wrap[aria-busy="false"]'))
       await button('详情').first().waitFor()
     } else await page.getByRole('heading', { name: '审计日志', exact: true }).first().waitFor()
   }
@@ -61,24 +67,22 @@ async (page) => {
   results.push('chairman read/export/directive controls')
 
   await switchUser('EMP010')
-  assert(await button('供应名录').count() === 0 && await button('新建').count() === 0, 'Admin business UI exposed')
+  assert(await button('全部供应商').count() === 0 && await button('新建').count() === 0, 'Admin business UI exposed')
   assert(await page.getByRole('heading', { name: '审计日志', exact: true }).count() > 0, 'Admin audit missing')
   results.push('administrator audit-only view')
 
   await switchUser('EMP003')
-  await page.getByRole('tab', { name: '原材料', exact: true }).click()
-  await page.waitForResponse(response => response.url().includes('/api/suppliers?') && response.url().includes('supplier_type'))
+  await page.locator('.sidebar').getByRole('button', { name: '原材料', exact: true }).click()
+  await page.waitForFunction(() => document.querySelector('.sidebar [aria-current="page"]')?.textContent.includes('原材料'))
   assert((await page.locator('.supplier-table tbody tr').count()) > 0, 'Category results missing')
   await button('重置').click()
   await page.getByLabel('搜索供应商').fill('不存在的验收供应商')
-  await button('查询').click()
   await page.getByText('暂无匹配供应商', { exact: true }).waitFor()
   await button('重置').first().click()
   await button('详情').first().waitFor()
-  await Promise.all([
-    page.waitForResponse(response => response.url().includes('/api/suppliers?') && response.url().includes('page=2')),
-    button('下一页').click(),
-  ])
+  assert(await page.locator('.sidebar').getByRole('button', { name: '原材料', exact: true }).getAttribute('aria-current') === 'page', 'Reset displaced category scope')
+  await page.locator('.sidebar').getByRole('button', { name: '全部供应商', exact: true }).click()
+  await button('下一页').click()
   await page.waitForFunction(() => !document.querySelector('[aria-label="上一页"]').disabled)
   assert(await button('上一页').isEnabled(), 'Pagination did not advance')
   const downloadEvent = page.waitForEvent('download')

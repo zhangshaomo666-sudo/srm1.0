@@ -25,7 +25,11 @@ async (page) => {
       await page.getByRole('heading', { name: '审计日志', exact: true }).first().waitFor()
       return
     }
-    const directoryButton = page.getByRole('button', { name: '供应名录', exact: true })
+    const expand = page.getByRole('button', { name: '展开侧边栏', exact: true })
+    if (await expand.count()) await expand.click()
+    const tree = page.locator('.sidebar').getByRole('button', { name: '供应商名录', exact: true })
+    if (await tree.getAttribute('aria-expanded') === 'false') await tree.click()
+    const directoryButton = page.getByRole('button', { name: '全部供应商', exact: true })
     if (await directoryButton.count()) await directoryButton.click()
     await page.locator('.supplier-table tbody tr').first().waitFor()
     await page.waitForFunction(() => document.querySelector('.table-wrap[aria-busy="false"]'))
@@ -67,8 +71,11 @@ async (page) => {
         sidebar: rect('.sidebar')?.width,
         topbar: rect('.topbar')?.height,
         navHeights: nodes('.nav-item').filter(visible).map(element => element.getBoundingClientRect().height),
-        filterHeights: nodes('.filters > select, .filters > button, .filters .search-field').filter(visible)
+        filterHeights: nodes('.directory-filters > select, .directory-filters > button, .directory-filters > label, .directory-filters .search-field').filter(visible)
           .map(element => ({ element: element.tagName, height: element.getBoundingClientRect().height })),
+        filterTops: nodes('.directory-filters > select, .directory-filters > button, .directory-filters > label, .directory-filters .search-field').filter(visible)
+          .map(element => Math.round(element.getBoundingClientRect().top)),
+        primaryActions: nodes('.supplier-panel-heading .btn-primary').filter(visible).length,
         rowHeights: nodes('.supplier-table tbody tr').map(element => element.getBoundingClientRect().height),
         kpiTops: nodes('.kpi-card').map(element => Math.round(element.getBoundingClientRect().top)),
         kpiIcons: nodes('.kpi-icon').filter(visible).length,
@@ -83,18 +90,21 @@ async (page) => {
     await ready('EMP003')
     const measured = await geometry()
     assert(measured.incorrectTokens.length === 0, `Design token mismatch: ${JSON.stringify(measured.incorrectTokens)}`)
-    assert(measured.sidebar >= 212 && measured.sidebar <= 220, `Sidebar must be 212–220px, got ${measured.sidebar}`)
+    assert(measured.sidebar >= 228 && measured.sidebar <= 240, `Sidebar must be 228–240px, got ${measured.sidebar}`)
     assert(measured.topbar === 52, `Topbar must be 52px, got ${measured.topbar}`)
-    assert(measured.navHeights.every(height => height === 36), `Navigation height mismatch: ${measured.navHeights}`)
+    assert(measured.navHeights.every(height => height >= 34 && height <= 36), `Navigation height mismatch: ${measured.navHeights}`)
     assert(measured.filterHeights.every(({ height }) => height >= 32 && height <= 34), `Filter controls are not 32–34px: ${JSON.stringify(measured.filterHeights)}`)
+    assert(measured.filterTops.length >= 5 && new Set(measured.filterTops).size === 1, `Desktop directory toolbar must form one row: ${measured.filterTops}`)
+    assert(measured.primaryActions === 1, 'Directory toolbar must keep one primary action')
+    assert(await page.locator('.category-tabs, .quick-filter-bar, [aria-label="资质筛选"]').count() === 0, 'Duplicate directory navigation controls remained')
     assert(measured.rowHeights.length > 0 && measured.rowHeights.every(height => height >= 42 && height <= 44), `Supplier row density mismatch: ${measured.rowHeights}`)
     assert(new Set(measured.kpiTops).size === 1, 'Desktop KPI metrics must form one horizontal row')
     assert(measured.kpiIcons === 0, 'Decorative KPI icons remain')
     assert(!measured.brandFramed, 'Brand icon is enclosed in a decorative card')
     assert(measured.prohibitedEffects.length === 0, `Prohibited page effect: ${JSON.stringify(measured.prohibitedEffects.slice(0, 8))}`)
     assert(measured.oversizeRadii.length === 0, `Container radius exceeds 8px: ${measured.oversizeRadii}`)
-    results.push('exact design tokens and 216px/52px/36px desktop geometry')
-    results.push('single-row KPI metrics, compact controls and 42–44px supplier rows')
+    results.push('exact design tokens and 234px/52px/34–36px desktop geometry')
+    results.push('single-row KPI metrics and filter toolbar, compact controls and 42–44px supplier rows')
     results.push('no gradients, glass, page shadows, decorative KPI icons or oversized corners')
 
     await page.getByRole('button', { name: '详情', exact: true }).first().click()

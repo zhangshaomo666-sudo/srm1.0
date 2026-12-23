@@ -11,6 +11,7 @@ const props = defineProps({
   summary: { type: Object, default: null },
   loading: { type: Boolean, default: false },
 })
+const emit = defineEmits(['navigate-stage', 'navigate-type', 'navigate-grade'])
 
 const stageElement = ref(null)
 const distributionElement = ref(null)
@@ -92,6 +93,15 @@ function resize() {
 onMounted(() => {
   stageChart = init(stageElement.value)
   distributionChart = init(distributionElement.value)
+  stageChart.on('click', params => {
+    if (!props.loading && stages.includes(params.name) && Number(params.value) > 0) emit('navigate-stage', params.name)
+  })
+  distributionChart.on('click', params => {
+    const values = props.summary?.[distributionMode.value === 'type' ? 'by_type' : 'by_grade'] || {}
+    if (!props.loading && Object.hasOwn(values, params.name) && Number(params.value) > 0) {
+      emit(distributionMode.value === 'type' ? 'navigate-type' : 'navigate-grade', params.name)
+    }
+  })
   if (typeof ResizeObserver !== 'undefined') {
     observer = new ResizeObserver(resize)
     observer.observe(stageElement.value)

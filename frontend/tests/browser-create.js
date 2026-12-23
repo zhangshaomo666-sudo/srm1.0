@@ -7,6 +7,11 @@ async (page) => {
   const cancel = page.getByRole('button', { name: '取消', exact: true })
   if (await cancel.count()) await cancel.click()
   await page.getByLabel('账号菜单').selectOption('EMP003')
+  if (await page.getByRole('button', { name: '展开侧边栏', exact: true }).count()) await page.getByRole('button', { name: '展开侧边栏', exact: true }).click()
+  const tree = page.locator('.sidebar').getByRole('button', { name: '供应商名录', exact: true })
+  if (await tree.getAttribute('aria-expanded') === 'false') await tree.click()
+  await page.getByRole('button', { name: '全部供应商', exact: true }).click()
+  await page.waitForFunction(() => document.querySelector('.supplier-panel .table-wrap[aria-busy="false"]'))
   await page.getByRole('button', { name: '新建', exact: true }).click()
   const form = page.getByRole('dialog', { name: '新建供应商' })
   const name = `前端验收材料供应商${Date.now()}`

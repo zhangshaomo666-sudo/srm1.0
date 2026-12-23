@@ -10,12 +10,13 @@ async (page) => {
     await identity.selectOption('EMP002')
     await ready
   }
-  await page.getByRole('button', { name: '供应名录', exact: true }).click()
+  if (await page.getByRole('button', { name: '展开侧边栏', exact: true }).count()) await page.getByRole('button', { name: '展开侧边栏', exact: true }).click()
+  const tree = page.locator('.sidebar').getByRole('button', { name: '供应商名录', exact: true })
+  if (await tree.getAttribute('aria-expanded') === 'false') await tree.click()
+  await page.getByRole('button', { name: '全部供应商', exact: true }).click()
+  await page.waitForFunction(() => document.querySelector('.supplier-panel .table-wrap[aria-busy="false"]'))
   await page.getByLabel('搜索供应商').fill('前端验收材料供应商')
-  await Promise.all([
-    page.waitForResponse(response => response.url().includes('/api/suppliers?') && response.url().includes('keyword=')),
-    page.getByRole('button', { name: '查询', exact: true }).click(),
-  ])
+  await page.waitForFunction(() => [...document.querySelectorAll('.supplier-table tbody tr')].length > 0 && [...document.querySelectorAll('.supplier-table tbody tr')].every(row => row.textContent.includes('前端验收材料供应商')))
   await page.getByRole('row').filter({ hasText: '前端验收材料供应商' }).first().getByRole('button', { name: '详情', exact: true }).click()
   const drawer = page.getByRole('dialog', { name: '供应商详情' })
   await drawer.getByRole('button', { name: '转派负责' }).click()
