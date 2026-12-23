@@ -1,8 +1,28 @@
 # 独立供应商管理系统 SRM
 
-阶段 1 已实现独立 FastAPI 后端、SQLite 数据模型、演示数据、RBAC、脱敏和审计；阶段 2 已新增可跨机器使用的 HTTP CLI 与 `srm-skill`。项目与 CRM 分开运行，不导入 CRM 代码、不访问 CRM 数据库。当前不包含前端，也不自动推送 Git。
+阶段 1 已实现独立 FastAPI 后端、SQLite 数据模型、演示数据、RBAC、脱敏和审计；阶段 2 已新增可跨机器使用的 HTTP CLI 与 `srm-skill`；阶段 3 已完成 Vue 3 + Vite + ECharts 前端。项目与 CRM 分开运行，不导入 CRM 代码、不访问 CRM 数据库，也不自动推送 Git。
 
 业务依据：[产品需求](docs/srm_prd.md)、[架构设计](docs/srm_architecture.md)。
+
+## 独立前端（阶段 3）
+
+先按下方后端步骤启动 SRM，另开终端进入 `frontend/`：
+
+```powershell
+cd frontend
+npm ci
+npm run dev
+```
+
+访问 [供应商工作台](http://127.0.0.1:5174)。开发端口默认 `5174`，`/api` 代理至 `http://127.0.0.1:8001`；可通过 `frontend/.env` 覆盖 `frontend/.env.example` 中的配置。现有 CRM 端口和代码不受影响。
+
+已提供供应商总览、权限内 KPI、准入漏斗和类别/等级分布、类别与快捷筛选、分页、合规导出、查重表单、考察时间轴、供货库存维护、负责人转派和审计 Diff。右上角可切换十个演示身份；页面权限与后端一致。无看板权限的身份只展示可见名录和预警指标，不请求受限汇总，隐藏年采额。
+
+```powershell
+npm run build
+```
+
+输出位于 `frontend/dist/`。生产静态部署需要为 `/api` 配置反向代理；`npm run preview` 仅预览构建文件，不等同于带 API 代理的开发服务。详见 [前端说明](frontend/README.md) 与 [阶段 3 验证摘要](docs/STAGE3_VALIDATION.md)。
 
 ## 独立 srm-skill（阶段 2）
 

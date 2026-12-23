@@ -1,0 +1,30 @@
+// Playwright CLI run-code snippet. Only run against the disposable test server.
+async (page) => {
+  page.setDefaultTimeout(7000)
+  if (new URL(page.url()).port !== '5175') throw new Error('Use the isolated frontend on port 5175')
+  const guard = await page.request.get(new URL('/api/users', page.url()).href, { headers: { 'X-User-Id': 'EMP003', 'X-Client-Source': 'web' } })
+  if (guard.headers()['x-srm-test-database'] !== 'ephemeral') throw new Error('Refusing writes outside the disposable database')
+  const cancel = page.getByRole('button', { name: '取消', exact: true })
+  if (await cancel.count()) await cancel.click()
+  await page.getByLabel('账号菜单').selectOption('EMP003')
+  await page.getByRole('button', { name: '新建', exact: true }).click()
+  const form = page.getByRole('dialog', { name: '新建供应商' })
+  const name = `前端验收材料供应商${Date.now()}`
+  await form.getByLabel('供应商名称').fill(name)
+  await form.getByLabel('联系人', { exact: false }).fill('测试联系人')
+  await form.getByLabel('联系方式').fill('138****0002; vendor02@example.invalid')
+  await form.getByLabel('采购负责人').selectOption('4')
+  await form.getByRole('button', { name: '保存档案' }).click()
+  await form.getByText('存在重复记录，请联系采购负责人核对。', { exact: true }).waitFor()
+  if ((await form.innerText()).includes('SUP-2026-0002')) throw new Error('Restricted duplicate disclosed its code')
+  await form.getByLabel('联系方式').fill(`browser-${Date.now()}@example.invalid`)
+  await form.getByLabel('默认交期 / 天').fill('6')
+  await form.getByLabel('年采金额 / 万元').fill('56.78')
+  await form.getByLabel('结算条款').fill('月结30天')
+  await form.getByRole('button', { name: '保存档案' }).click()
+  await form.waitFor({ state: 'hidden' })
+  const drawer = page.getByRole('dialog', { name: '供应商详情' })
+  await drawer.getByRole('heading', { name, exact: true }).waitFor()
+  if (!(await drawer.innerText()).includes('56.78')) throw new Error('Created supplier amount missing')
+  return { passed: ['restricted duplicate is anonymous', 'supplier created through UI'], supplier: name }
+}

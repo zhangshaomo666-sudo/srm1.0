@@ -1,0 +1,237 @@
+<script setup>
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import OverlayPanel from './OverlayPanel.vue'
+import { STAGES, METHODS, RESULTS, ITEM_STATUSES, canEdit, canFollowup, canFreeze, canAssign, formatDate, formatMoney, personName, badgeClass, accountLabel } from '../lib/domain.js'
+
+const props = defineProps({ supplierId: Number, user: Object, users: { type: Array, default: () => [] }, api: Object, refreshToken: Number })
+const emit = defineEmits(['close', 'edit', 'changed'])
+const supplier = ref(null), loading = ref(true), error = ref(''), success = ref(''), busy = ref(false)
+const tab = ref('history'), showFollowup = ref(false), showAssignment = ref(false), freezeConfirm = ref(false)
+const stage = ref(''), itemEditor = ref(null)
+const assignment = reactive({ owner_id: '', collaborator_ids: [] })
+const followup = reactive({ followup_method: '电话', content: '', result: '持续洽谈', next_plan: '', next_followup_at: '', followup_date: '', stage_after: '' })
+const item = reactive({ sku_code: '', item_name: '', spec: '', available_stock: 0, moq: 1, lead_time_days: '', unit_cost: '', status: '正常供货' })
+let itemBaseline = {}, alive = true, requestVersion = 0
+onBeforeUnmount(() => { alive = false; requestVersion++ })
+
+const editable = computed(() => supplier.value && canEdit(props.user, supplier.value))
+const followupAllowed = computed(() => supplier.value && canFollowup(props.user, supplier.value))
+const assignable = computed(() => supplier.value && canAssign(props.user, supplier.value))
+const freezable = computed(() => supplier.value && canFreeze(props.user, supplier.value))
+const regularStages = computed(() => STAGES.filter(value => value !== '冻结停用'))
+const hasCosts = computed(() => supplier.value?.items?.some(row => Object.hasOwn(row, 'unit_cost')) || false)
+const ownerOptions = computed(() => props.users.filter(person => person.is_active !== false && ['buyer', 'department_manager'].includes(person.role)
+  && (props.user?.role !== 'department_manager' || person.department_id === props.user.department_id)))
+const collaborators = computed(() => ownerOptions.value.filter(person => person.role === 'buyer' && person.id !== Number(assignment.owner_id)))
+const qualificationLabels = { expired: '资质过期', expiring: '资质临期', valid: '资质有效', missing: '资质待补' }
+
+async function load() {
+  const version = ++requestVersion
+  loading.value = true; error.value = ''
+  try {
+    const data = await props.api.get(`/suppliers/${props.supplierId}`)
+    if (!alive || version !== requestVersion) return
+    supplier.value = data; stage.value = data.stage
+  } catch (failure) {
+    if (alive && version === requestVersion && failure.name !== 'AbortError') {
+      if ([401, 403, 404].includes(failure.status)) supplier.value = null
+      error.value = failure.message || '读取失败，请重试'
+    }
+  }
+  finally { if (alive && version === requestVersion) loading.value = false }
+}
+watch(() => [props.supplierId, props.refreshToken], (value, previous) => {
+  if (!previous || value[0] !== previous[0]) {
+    supplier.value = null
+    showFollowup.value = false; showAssignment.value = false; freezeConfirm.value = false
+    itemEditor.value = null; success.value = ''; error.value = ''
+  }
+  load()
+}, { immediate: true })
+watch(() => assignment.owner_id, () => { assignment.collaborator_ids = assignment.collaborator_ids.filter(id => id !== Number(assignment.owner_id)) })
+
+async function mutate(operation, message, after) {
+  if (busy.value) return
+  error.value = ''; success.value = ''; busy.value = true
+  try {
+    await operation()
+    if (!alive) return
+    after?.(); success.value = message
+    await load()
+    if (alive) emit('changed')
+  } catch (failure) { if (alive && failure.name !== 'AbortError') error.value = failure.message || '保存失败，请重试' }
+  finally { if (alive) busy.value = false }
+}
+function changeStage() {
+  if (!editable.value || stage.value === supplier.value.stage || stage.value === '冻结停用') return
+  mutate(() => props.api.post(`/suppliers/${props.supplierId}/stage`, { stage: stage.value }), '合作阶段已更新')
+}
+function freeze() {
+  if (!freezable.value) return
+  mutate(() => props.api.post(`/suppliers/${props.supplierId}/stage`, { stage: '冻结停用' }), '已冻结停用', () => { freezeConfirm.value = false })
+}
+function openAssignment() {
+  assignment.owner_id = supplier.value.owner_id
+  assignment.collaborator_ids = [...(supplier.value.collaborator_ids || [])]
+  showAssignment.value = !showAssignment.value
+}
+function saveAssignment() {
+  if (!assignable.value) return
+  const ownerId = Number(assignment.owner_id)
+  if (!ownerOptions.value.some(person => person.id === ownerId)) { error.value = '请选择有效采购负责人'; return }
+  mutate(() => props.api.post(`/suppliers/${props.supplierId}/assignment`, { owner_id: ownerId, collaborator_ids: [...assignment.collaborator_ids] }), '负责人已更新', () => { showAssignment.value = false })
+}
+function saveFollowup() {
+  if (!followupAllowed.value) return
+  if (!followup.content.trim()) { error.value = '请填写沟通内容'; return }
+  const payload = { followup_method: followup.followup_method, content: followup.content.trim(), result: followup.result }
+  if (followup.next_plan.trim()) payload.next_plan = followup.next_plan.trim()
+  if (followup.next_followup_at) payload.next_followup_at = followup.next_followup_at
+  if (followup.followup_date) {
+    const selected = new Date(followup.followup_date)
+    if (Number.isNaN(selected.getTime())) { error.value = '请填写有效沟通时间'; return }
+    payload.followup_date = selected.toISOString()
+  }
+  if (editable.value && followup.stage_after) payload.stage_after = followup.stage_after
+  mutate(() => props.api.post(`/suppliers/${props.supplierId}/followups`, payload), '考察记录已追加', () => {
+    Object.assign(followup, { followup_method: '电话', content: '', result: '持续洽谈', next_plan: '', next_followup_at: '', followup_date: '', stage_after: '' })
+    showFollowup.value = false
+  })
+}
+function itemPayload() {
+  return {
+    sku_code: item.sku_code.trim(), item_name: item.item_name.trim(), spec: item.spec.trim() || null,
+    available_stock: Number(item.available_stock), moq: Number(item.moq),
+    lead_time_days: item.lead_time_days === '' ? null : Number(item.lead_time_days),
+    unit_cost: item.unit_cost === '' ? null : String(item.unit_cost), status: item.status,
+  }
+}
+function openItem(row = null) {
+  if (!editable.value) return
+  itemEditor.value = row ? row.id : 'new'
+  Object.assign(item, { sku_code: row?.sku_code || '', item_name: row?.item_name || '', spec: row?.spec || '',
+    available_stock: row?.available_stock ?? 0, moq: row?.moq ?? 1,
+    lead_time_days: row?.lead_time_days ?? '', unit_cost: row?.unit_cost ?? '', status: row?.status || '正常供货' })
+  itemBaseline = itemPayload()
+}
+function saveItem() {
+  if (!editable.value) return
+  const data = itemPayload()
+  if (!/^SKU-[A-Z0-9][A-Z0-9-]*$/.test(data.sku_code) || data.sku_code.length > 60) { error.value = 'SKU 编码格式不正确'; return }
+  if (!data.item_name) { error.value = '请填写物料名称'; return }
+  if (!Number.isSafeInteger(data.available_stock) || data.available_stock < 0 || !Number.isSafeInteger(data.moq) || data.moq < 1) { error.value = '库存应为非负整数，MOQ 应为正整数'; return }
+  if (data.lead_time_days !== null && (!Number.isInteger(data.lead_time_days) || data.lead_time_days < 1 || data.lead_time_days > 36500)) { error.value = '交期应为 1–36500 的整数'; return }
+  if (data.unit_cost !== null && !/^\d{1,14}(\.\d{1,2})?$/.test(data.unit_cost)) { error.value = '底价应为非负数，最多两位小数'; return }
+  const isNew = itemEditor.value === 'new'
+  const payload = isNew ? data : Object.fromEntries(Object.entries(data).filter(([key, value]) => JSON.stringify(value) !== JSON.stringify(itemBaseline[key])))
+  if (!isNew && !Object.keys(payload).length) { itemEditor.value = null; return }
+  const url = `/suppliers/${props.supplierId}/items`
+  mutate(() => isNew ? props.api.post(url, payload) : props.api.patch(`${url}/${itemEditor.value}`, payload), isNew ? '供货物料已新增' : '供货物料已更新', () => { itemEditor.value = null })
+}
+</script>
+
+<template>
+  <OverlayPanel title="供应商详情" kind="drawer" :close-disabled="busy" @close="emit('close')">
+    <div class="drawer-body">
+      <div v-if="loading && !supplier" class="empty-state" role="status">正在读取档案…</div>
+      <div v-if="error" class="notice notice-error" role="alert">{{ error }} <button v-if="!supplier" type="button" class="btn btn-ghost" @click="load">重试</button></div>
+      <div v-if="success" class="notice notice-success" role="status">{{ success }}</div>
+      <template v-if="supplier">
+        <section class="supplier-hero">
+          <div class="supplier-hero-text"><p class="eyebrow">{{ supplier.supplier_code }}</p><h2>{{ supplier.supplier_name }}</h2><div class="badge-row"><span class="badge" :class="badgeClass(supplier.stage)">{{ supplier.stage }}</span><span class="badge badge-neutral">{{ supplier.grade }}</span><span class="badge" :class="supplier.qualification_status === 'expired' ? 'badge-danger' : supplier.qualification_status === 'expiring' ? 'badge-warning' : 'badge-neutral'">{{ qualificationLabels[supplier.qualification_status] }}</span><span v-if="supplier.need_support" class="badge badge-info">需支持</span></div></div>
+          <button v-if="editable" type="button" class="btn btn-primary" :disabled="busy" @click="emit('edit', supplier)">编辑档案</button>
+        </section>
+        <dl class="detail-grid">
+          <div><dt>供应类别</dt><dd>{{ supplier.supplier_type }}</dd></div>
+          <div v-if="supplier.owner_id"><dt>采购负责</dt><dd>{{ personName(users, supplier.owner_id) }}</dd></div>
+          <div><dt>默认交期</dt><dd>{{ supplier.lead_time_days ?? '—' }}<span v-if="supplier.lead_time_days != null"> 天</span></dd></div>
+          <div><dt>供货条目</dt><dd>{{ supplier.items?.length || 0 }} 项</dd></div>
+          <div><dt>资质到期</dt><dd>{{ formatDate(supplier.qualification_expire_at) }}</dd></div>
+          <div v-if="Object.hasOwn(supplier, 'next_followup_at')"><dt>下次跟进</dt><dd :class="{ 'text-danger': supplier.followup_overdue }">{{ formatDate(supplier.next_followup_at) }}<span v-if="supplier.followup_overdue"> · 已逾期</span></dd></div>
+          <div v-if="Object.hasOwn(supplier, 'contact_name')"><dt>联系人员</dt><dd>{{ supplier.contact_name || '—' }}</dd></div>
+          <div v-if="Object.hasOwn(supplier, 'contact_info')"><dt>联系方式</dt><dd>{{ supplier.contact_info || '—' }}</dd></div>
+          <div v-if="Object.hasOwn(supplier, 'payment_terms')"><dt>结算条款</dt><dd>{{ supplier.payment_terms || '—' }}</dd></div>
+          <div v-if="Object.hasOwn(supplier, 'estimated_annual_amount')"><dt>年采金额</dt><dd>{{ formatMoney(supplier.estimated_annual_amount) }} 万元</dd></div>
+          <div v-if="supplier.support_detail" class="span-2"><dt>支持事项</dt><dd>{{ supplier.support_detail }}<span v-if="supplier.support_assignee_id"> · {{ personName(users, supplier.support_assignee_id) }}</span></dd></div>
+          <div v-if="supplier.remark" class="span-2"><dt>内部备注</dt><dd>{{ supplier.remark }}</dd></div>
+        </dl>
+        <div v-if="editable || assignable || freezable" class="management-row">
+          <form v-if="editable" class="inline-stage" @submit.prevent="changeStage"><label for="drawer-stage">合作阶段</label><select id="drawer-stage" v-model="stage" :disabled="busy"><option v-if="stage === '冻结停用'" disabled>冻结停用</option><option v-for="value in regularStages" :key="value">{{ value }}</option></select><button class="btn btn-ghost" :disabled="busy || stage === supplier.stage">更新阶段</button></form>
+          <button v-if="assignable" type="button" class="btn btn-ghost" :disabled="busy" @click="openAssignment">转派负责</button>
+          <button v-if="freezable && supplier.stage !== '冻结停用'" type="button" class="btn btn-danger-ghost" :disabled="busy" @click="freezeConfirm = !freezeConfirm">冻结停用</button>
+        </div>
+        <div v-if="freezeConfirm" class="notice notice-warning freeze-confirm"><span>确认冻结该供应商？冻结后不再计入合格供货来源。</span><button type="button" class="btn btn-danger" :disabled="busy" @click="freeze">确认冻结</button><button type="button" class="btn btn-ghost" :disabled="busy" @click="freezeConfirm = false">取消</button></div>
+        <form v-if="showAssignment && assignable" class="inline-form" @submit.prevent="saveAssignment"><h3>负责人转派</h3><fieldset :disabled="busy"><div class="form-grid"><label class="field">采购负责<select v-model="assignment.owner_id" required><option v-for="person in ownerOptions" :key="person.id" :value="person.id">{{ accountLabel(person) }}</option></select></label><div class="field span-2"><span>协作采购</span><div class="choice-list"><label v-for="person in collaborators" :key="person.id" class="checkbox-label"><input v-model="assignment.collaborator_ids" type="checkbox" :value="person.id">{{ accountLabel(person) }}</label></div></div></div><div class="inline-actions"><button type="button" class="btn btn-ghost" @click="showAssignment = false">取消</button><button class="btn btn-primary">保存转派</button></div></fieldset></form>
+
+        <div class="drawer-tabs" role="tablist" aria-label="供应商资料"><button id="history-tab" type="button" role="tab" :aria-selected="tab === 'history'" aria-controls="history-panel" :tabindex="tab === 'history' ? 0 : -1" :class="{ active: tab === 'history' }" @click="tab = 'history'" @keydown.right.prevent="tab = 'inventory'"><span>考察记录</span><span class="tab-count">{{ supplier.followups?.length ?? 0 }}</span></button><button id="inventory-tab" type="button" role="tab" :aria-selected="tab === 'inventory'" aria-controls="inventory-panel" :tabindex="tab === 'inventory' ? 0 : -1" :class="{ active: tab === 'inventory' }" @click="tab = 'inventory'" @keydown.left.prevent="tab = 'history'"><span>供货目录</span><span class="tab-count">{{ supplier.items?.length ?? 0 }}</span></button></div>
+        <section v-if="tab === 'history'" id="history-panel" role="tabpanel" aria-labelledby="history-tab" class="tab-panel">
+          <div class="panel-heading"><h3>沟通与考察</h3><button v-if="followupAllowed" class="btn btn-primary" type="button" :disabled="busy" @click="showFollowup = !showFollowup">新增跟进</button></div>
+          <form v-if="showFollowup && followupAllowed" class="inline-form followup-form" @submit.prevent="saveFollowup"><fieldset :disabled="busy"><div class="form-grid"><label class="field">沟通方式<select v-model="followup.followup_method"><option v-for="method in METHODS" :key="method">{{ method }}</option></select></label><label class="field">跟进结论<select v-model="followup.result"><option v-for="result in RESULTS" :key="result">{{ result }}</option></select></label><label class="field span-2">沟通内容 <span class="required">*</span><textarea v-model="followup.content" required maxlength="20000" rows="3" placeholder="记录考察结论、沟通要点或批示"></textarea></label><label class="field">沟通时间<input v-model="followup.followup_date" type="datetime-local"></label><label class="field">下次跟进<input v-model="followup.next_followup_at" type="date"></label><label class="field span-2">下步计划<input v-model="followup.next_plan" maxlength="500" placeholder="填写下一步安排"></label><label v-if="editable" class="field span-2">推进阶段<select v-model="followup.stage_after"><option value="">保持当前阶段</option><option v-for="value in regularStages" :key="value">{{ value }}</option></select></label></div><div class="inline-actions"><button type="button" class="btn btn-ghost" @click="showFollowup = false">取消</button><button class="btn btn-primary">保存跟进</button></div></fieldset></form>
+          <div v-if="!Object.hasOwn(supplier, 'followups')" class="empty-state">暂无考察记录</div>
+          <div v-else-if="!supplier.followups.length" class="empty-state">暂无考察记录</div>
+          <ol v-else class="timeline"><li v-for="record in supplier.followups" :key="record.id" class="timeline-item"><div class="timeline-dot"></div><div class="timeline-card"><div class="timeline-meta"><strong>{{ record.followup_method }}</strong><span class="badge badge-neutral">{{ record.result }}</span><time>{{ formatDate(record.followup_date, true) }}</time></div><p v-if="Object.hasOwn(record, 'content')" class="timeline-content">{{ record.content }}</p><p v-else class="muted">内容未提供</p><p v-if="record.next_plan" class="timeline-next"><span>下步计划</span>{{ record.next_plan }}</p><div class="timeline-footer"><span>{{ personName(users, record.operator_id) }}</span><span v-if="record.next_followup_at">下次跟进 {{ formatDate(record.next_followup_at) }}</span><span v-if="record.stage_after">{{ record.stage_after }}</span></div></div></li></ol>
+        </section>
+        <section v-else id="inventory-panel" role="tabpanel" aria-labelledby="inventory-tab" class="tab-panel">
+          <div class="panel-heading"><div><h3>供货与库存</h3><p class="muted inventory-note">参考库存，以供应商实际确认为准</p></div><button v-if="editable" type="button" class="btn btn-primary" :disabled="busy" @click="openItem()">新增物料</button></div>
+          <div class="table-scroll"><table class="inventory-table"><thead><tr><th>供货物料</th><th>参考库存</th><th>起订数量</th><th>交期</th><th v-if="hasCosts">采购底价</th><th>供货状态</th><th v-if="editable">操作</th></tr></thead><tbody><tr v-for="row in supplier.items" :key="row.id"><td><strong>{{ row.item_name }}</strong><span class="cell-sub">{{ row.sku_code }}</span><span v-if="row.spec" class="cell-sub">{{ row.spec }}</span></td><td class="number">{{ Number(row.available_stock).toLocaleString('zh-CN') }}</td><td class="number">{{ row.moq }}</td><td>{{ row.lead_time_days == null ? '待确认' : `${row.lead_time_days} 天` }}</td><td v-if="hasCosts">{{ Object.hasOwn(row, 'unit_cost') ? formatMoney(row.unit_cost) : '—' }}</td><td><span class="badge" :class="badgeClass(row.status)">{{ row.status }}</span></td><td v-if="editable"><button type="button" class="btn btn-link" :disabled="busy" @click="openItem(row)">编辑</button></td></tr><tr v-if="!supplier.items?.length"><td :colspan="5 + Number(hasCosts) + Number(editable)" class="empty-state">暂无供货目录</td></tr></tbody></table></div>
+        </section>
+      </template>
+    </div>
+  </OverlayPanel>
+</template>
+
+<style scoped>
+.drawer-body { overflow: auto; padding: 24px 28px 40px; min-height: 0; flex: 1; }
+.supplier-hero { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; }
+.supplier-hero-text { min-width: 0; }
+.supplier-hero h2 { font-size: 22px; margin: 7px 0 14px; overflow-wrap: anywhere; line-height: 1.5; }
+.eyebrow { font-size: 12px; letter-spacing: .07em; color: #728298; margin: 0; }
+.badge-row { display: flex; flex-wrap: wrap; gap: 7px; }
+.detail-grid { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 20px; padding: 24px 0; margin: 0; border-bottom: 1px solid #e8edf2; }
+.detail-grid dt { color: #7c8998; font-size: 12px; margin-bottom: 7px; }
+.detail-grid dd { color: #34475b; line-height: 1.65; margin: 0; overflow-wrap: anywhere; font-size: 14px; }
+.management-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; padding: 17px 0; }
+.inline-stage { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-right: auto; }
+.inline-stage label { color: #7c8998; font-size: 12px; }
+.inline-stage select { width: 130px; }
+.freeze-confirm { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.freeze-confirm span { margin-right: auto; }
+.drawer-tabs { display: flex; gap: 26px; border-bottom: 1px solid #e4eaf0; margin-top: 18px; }
+.drawer-tabs button { border: 0; background: transparent; padding: 13px 2px; cursor: pointer; display: flex; align-items: center; gap: 8px; color: #768497; border-bottom: 2px solid transparent; font-size: 14px; }
+.drawer-tabs button.active { color: #147a76; border-color: #147a76; font-weight: 600; }
+.tab-count { font-size: 12px; background: #eff3f6; padding: 1px 6px; border-radius: 5px; }
+.tab-panel { padding-top: 20px; }
+.panel-heading { display: flex; justify-content: space-between; align-items: center; gap: 14px; margin-bottom: 20px; }
+.panel-heading h3, .inline-form h3 { margin: 0; font-size: 15px; color: #34475b; }
+.inventory-note { margin: 8px 0 0; font-size: 12px; }
+.inline-form { padding: 20px; background: #f7fafc; border: 1px solid #e4edf3; border-radius: 10px; margin-bottom: 22px; }
+.inline-form h3 { margin-bottom: 17px; }
+fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+.inline-actions { display: flex; gap: 9px; justify-content: flex-end; margin-top: 17px; }
+.choice-list { display: flex; gap: 10px 17px; flex-wrap: wrap; padding: 8px 0; }
+.checkbox-label { display: flex; align-items: center; gap: 7px; }
+.checkbox-label input { width: 16px; height: 16px; min-height: 16px; accent-color: #167b78; }
+.timeline { list-style: none; padding: 0 0 0 4px; margin: 0; }
+.timeline-item { position: relative; padding: 0 0 23px 24px; border-left: 1px solid #dfe8ee; }
+.timeline-item:last-child { border-color: transparent; }
+.timeline-dot { position: absolute; left: -5px; top: 4px; width: 9px; height: 9px; border-radius: 50%; background: #278c86; border: 2px solid white; box-shadow: 0 0 0 1px #acd6ce; }
+.timeline-card { border: 1px solid #e7edf2; border-radius: 9px; padding: 16px 18px; }
+.timeline-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; }
+.timeline-meta strong { font-size: 14px; }
+.timeline-meta time { margin-left: auto; color: #8794a4; font-size: 12px; }
+.timeline-content { white-space: pre-wrap; line-height: 1.8; color: #3f5368; margin: 13px 0; overflow-wrap: anywhere; }
+.timeline-next { color: #65798d; font-size: 12px; line-height: 1.7; margin: 10px 0; }
+.timeline-next span { margin-right: 9px; color: #8191a2; }
+.timeline-footer { display: flex; flex-wrap: wrap; gap: 15px; color: #8794a4; font-size: 12px; }
+.table-scroll { overflow-x: auto; }
+.inventory-table { width: 100%; min-width: 650px; border-collapse: collapse; text-align: left; }
+.inventory-table th { font-size: 12px; color: #7b8c9e; background: #f7f9fb; font-weight: 500; padding: 12px; white-space: nowrap; }
+.inventory-table td { padding: 16px 12px; border-bottom: 1px solid #edf0f3; font-size: 14px; white-space: nowrap; }
+.inventory-table td:first-child { min-width: 170px; max-width: 220px; white-space: normal; }
+.inventory-table strong { color: #34475b; font-weight: 500; }
+.cell-sub { display: block; color: #8a97a6; font-size: 12px; line-height: 1.7; margin-top: 3px; }
+.number { font-variant-numeric: tabular-nums; }
+.required, .text-danger { color: #bc5151; }
+.notice-success { color: #176d54; background: #eef8f2; border: 1px solid #d0eadd; }
+@media (max-width: 740px) { .drawer-body { padding: 20px; }.detail-grid { grid-template-columns: repeat(2,minmax(0,1fr)); }.supplier-hero { flex-direction: column; }.timeline-meta time { width: 100%; margin-left: 0; } }
+</style>

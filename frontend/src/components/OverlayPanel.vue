@@ -1,0 +1,57 @@
+<script setup>
+import { getCurrentInstance, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { isTopOverlay, registerOverlay, unregisterOverlay } from './overlayState.js'
+
+const props = defineProps({ title: String, kind: { type: String, default: 'modal' }, closeDisabled: Boolean })
+const emit = defineEmits(['close'])
+const panel = ref(null)
+const titleId = `panel-title-${getCurrentInstance().uid}`
+const overlayToken = Symbol('overlay')
+let mounted = false
+
+function close() { if (!props.closeDisabled && isTopOverlay(overlayToken)) emit('close') }
+function keydown(event) {
+  if (!isTopOverlay(overlayToken)) return
+  if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close() }
+  if (event.key !== 'Tab') return
+  const items = [...panel.value.querySelectorAll('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex="0"]')]
+    .filter(element => element.getClientRects().length)
+  if (!items.length) { event.preventDefault(); panel.value.focus(); return }
+  const first = items[0], last = items.at(-1)
+  if (event.shiftKey && (document.activeElement === first || document.activeElement === panel.value)) { event.preventDefault(); last.focus() }
+  else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus() }
+}
+onMounted(async () => {
+  mounted = true
+  registerOverlay(overlayToken, panel.value)
+  await nextTick()
+  if (mounted && isTopOverlay(overlayToken)) panel.value?.focus()
+})
+onBeforeUnmount(() => {
+  mounted = false
+  unregisterOverlay(overlayToken)
+})
+</script>
+
+<template>
+  <Teleport to="body">
+    <div class="modal-backdrop" :class="{ 'drawer-backdrop': kind === 'drawer' }" @mousedown.self="close">
+      <section ref="panel" class="overlay-panel" :class="kind === 'drawer' ? 'supplier-drawer' : 'modal'" role="dialog" aria-modal="true" :aria-labelledby="titleId" tabindex="-1" @keydown="keydown">
+        <header class="modal-header">
+          <div class="overlay-heading"><h2 :id="titleId">{{ title }}</h2><slot name="subtitle" /></div>
+          <button type="button" class="btn btn-ghost" aria-label="关闭窗口" :disabled="closeDisabled" @click="close">关闭</button>
+        </header>
+        <slot />
+      </section>
+    </div>
+  </Teleport>
+</template>
+
+<style scoped>
+.overlay-panel { outline: none; display: flex; flex-direction: column; background: #fff; box-shadow: 0 24px 90px #132b4552; }
+.overlay-heading { min-width: 0; }
+.overlay-heading h2 { margin: 0; font-size: 19px; line-height: 1.5; }
+.supplier-drawer { width: min(1030px, 94vw); height: 100dvh; margin-left: auto; }
+.drawer-backdrop { justify-content: flex-end; padding: 0; }
+@media (max-width: 640px) { .supplier-drawer { width: 100vw; } }
+</style>
