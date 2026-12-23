@@ -142,17 +142,17 @@ async function save() {
 </template>
 
 <style scoped>
-.supplier-form { display: flex; flex-direction: column; min-height: 0; }
+.supplier-form { display: flex; flex-direction: column; min-height: 0; color: var(--text,#374151); }
 fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
-.form-subtitle { margin: 4px 0 0; color: #75859a; font-size: 12px; }
-.section-title { font-size: 14px; margin: 22px 0 14px; color: #263b50; }
+.form-subtitle { margin: 3px 0 0; color: var(--text-secondary,#6B7280); font: 12px var(--font-mono,ui-monospace,monospace); }
+.section-title { font-size: 14px; margin: 18px 0 10px; color: var(--text-primary,#111827); font-weight:600; }
 .section-title:first-child { margin-top: 0; }
-.required { color: #bd5252; }
-.choice-list { display: flex; flex-wrap: wrap; gap: 10px 16px; padding: 9px 0; }
-.checkbox-label { display: inline-flex; align-items: center; gap: 8px; font-size: 14px; }
-.checkbox-label input { width: 16px; height: 16px; min-height: 16px; accent-color: #167b78; }
-.duplicate-list { padding-left: 20px; margin: 7px 0; line-height: 1.8; }
+.required { color: var(--danger,#DC2626); }
+.choice-list { display: flex; flex-wrap: wrap; gap: 8px 14px; padding: 6px 0; }
+.checkbox-label { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; }
+.checkbox-label input { width: 15px; height: 15px; min-height: 15px; accent-color: var(--primary,#0F766E); }
+.duplicate-list { padding-left: 18px; margin: 6px 0; line-height: 1.6; }
 .notice { display: block; }
-.notice p { margin: 6px 0 0; }
+.notice p { margin: 5px 0 0; }
 .form-hint { margin-right: auto; font-size: 12px; }
 </style>

@@ -41,6 +41,15 @@ npx --yes --package @playwright/cli playwright-cli -s=srm-copy console error
 
 该脚本只切换账号和读取页面，不写业务数据；检查标题、品牌、账号名称、精简提示、五类角色按钮和窄屏布局。供应商名称、时间轴内容属于服务端业务数据，不通过更改显示文本伪装成正式数据，也不纳入静态界面文案断言。
 
+企业工作台的视觉密度与样式变量可用下列只读脚本复验（建议桌面视窗）：
+
+```powershell
+npx --yes --package @playwright/cli playwright-cli -s=srm-copy snapshot
+npx --yes --package @playwright/cli playwright-cli -s=srm-copy run-code --filename frontend/tests/browser-design-check.js
+```
+
+脚本检查全局颜色变量、导航/顶栏/控件尺寸、42–44px 表格行、单行 KPI、无渐变/玻璃/页面阴影、库存数字右对齐与等宽数字，并切换采购和业务账号验证底价与操作权限。只读取页面，不新增、编辑、导出或冻结业务数据。
+
 也可按顺序运行已验证的浏览器流程脚本（仍通过 Playwright CLI 执行，不使用项目外真实库）：
 
 ```powershell

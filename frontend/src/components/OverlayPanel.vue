@@ -48,10 +48,10 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.overlay-panel { outline: none; display: flex; flex-direction: column; background: #fff; box-shadow: 0 24px 90px #132b4552; }
+.overlay-panel { outline: none; display: flex; flex-direction: column; background: var(--surface,#fff); border: 1px solid var(--border,#E5E7EB); border-radius: 8px; box-shadow: 0 8px 24px #11182714; }
 .overlay-heading { min-width: 0; }
-.overlay-heading h2 { margin: 0; font-size: 19px; line-height: 1.5; }
-.supplier-drawer { width: min(1030px, 94vw); height: 100dvh; margin-left: auto; }
+.overlay-heading h2 { margin: 0; font-size: 18px; line-height: 1.4; color: var(--text-primary,#111827); }
+.supplier-drawer { width: min(960px, 94vw); height: 100dvh; margin-left: auto; border-radius: 8px 0 0 8px; }
 .drawer-backdrop { justify-content: flex-end; padding: 0; }
-@media (max-width: 640px) { .supplier-drawer { width: 100vw; } }
+@media (max-width: 640px) { .supplier-drawer { width: 100vw; border-radius:0; } }
 </style>
