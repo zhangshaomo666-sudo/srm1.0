@@ -1,0 +1,402 @@
+#!/usr/bin/env python3
+"""Portable SRM HTTP CLI; Python 3.11+, no third-party dependencies.
+
+The server remains the source of truth for access control and redaction.
+This script never reads local databases, imports backend code, or retries writes.
+"""
+
+from __future__ import annotations
+
+import argparse
+from datetime import date, datetime
+from http.client import HTTPException
+import json
+import math
+import os
+import socket
+import sys
+from typing import Any
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+
+DEFAULT_API_BASE = "http://127.0.0.1:8001"
+MAX_ID = 9223372036854775807
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+MAX_ALL_PAGES = 10000
+SUPPLIER_TYPES = ("原材料", "代工生产", "物流仓储", "耗材辅料", "服务外包")
+GRADES = ("A级核心", "B级常规", "C级备选", "待评估")
+REGULAR_STAGES = ("初次寻源", "资质初审", "打样评测", "商务议价", "合格准入", "观察整改")
+ALL_STAGES = (*REGULAR_STAGES, "冻结停用")
+FOLLOWUP_METHODS = ("验厂考察", "样品评测", "线上会议", "商务来访", "电话", "微信", "邮件")
+FOLLOWUP_RESULTS = ("通过", "持续洽谈", "需整改", "待补资料", "准入合格", "暂停合作", "淘汰")
+
+
+class CliError(Exception):
+    def __init__(self, code: str, message: str, status: int | None = None):
+        self.code = code
+        self.message = message
+        self.status = status
+        super().__init__(message)
+
+
+def write_json(value: Any, stream) -> None:
+    print(json.dumps(value, ensure_ascii=False, allow_nan=False), file=stream)
+
+
+def error_json(error: CliError) -> dict:
+    detail = {"code": error.code, "message": error.message}
+    if error.status is not None:
+        detail["status"] = error.status
+    return {"error": detail}
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        write_json(error_json(CliError("invalid_arguments", message)), sys.stderr)
+        raise SystemExit(2)
+
+
+def integer_between(low: int, high: int):
+    def parse(value: str) -> int:
+        try:
+            number = int(value)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError("必须为整数") from exc
+        if not low <= number <= high:
+            raise argparse.ArgumentTypeError(f"必须介于 {low} 与 {high} 之间")
+        return number
+    return parse
+
+
+def text_between(low: int, high: int):
+    def parse(value: str) -> str:
+        result = value.strip()
+        if not low <= len(result) <= high:
+            raise argparse.ArgumentTypeError(f"文本长度必须介于 {low} 与 {high} 之间")
+        return result
+    return parse
+
+
+def parse_timeout(value: str) -> float:
+    try:
+        timeout = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("超时必须为秒数") from exc
+    if not math.isfinite(timeout) or not 0 < timeout <= 120:
+        raise argparse.ArgumentTypeError("超时必须大于 0 且不超过 120 秒")
+    return timeout
+
+
+def parse_date(value: str) -> str:
+    try:
+        return date.fromisoformat(value).isoformat()
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("日期格式必须为 YYYY-MM-DD") from exc
+
+
+def parse_datetime(value: str) -> str:
+    try:
+        # Preserve an explicit timezone; naive dates use the server's UTC contract.
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).isoformat()
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("时间必须为 ISO 8601 日期时间") from exc
+
+
+def validate_identity(value: str | None) -> str:
+    if not value:
+        raise CliError("configuration_error", "请用 --user-id 或 SRM_USER_ID 指定当前员工身份")
+    identity = value.strip()
+    if not identity or len(identity) > 30 or any(ord(c) < 33 or ord(c) > 126 for c in identity):
+        raise CliError("configuration_error", "员工身份必须为不含空白的 ASCII 工号或本地数字 ID")
+    if identity.isdigit() and not 0 < int(identity) <= MAX_ID:
+        raise CliError("configuration_error", "员工数字 ID 超出有效范围")
+    return identity
+
+
+def validate_api_base(value: str) -> str:
+    if any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise CliError("configuration_error", "SRM API 地址不可包含控制字符")
+    value = value.strip()
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+        if (parsed.scheme not in {"http", "https"} or not parsed.hostname
+                or parsed.username is not None or parsed.password is not None
+                or "?" in value or "#" in value
+                or any(char.isspace() for char in value)
+                or (port is not None and not 1 <= port <= 65535)):
+            raise ValueError("invalid URL")
+        value.encode("ascii")
+    except (ValueError, UnicodeError) as exc:
+        raise CliError("configuration_error", "SRM API 地址须为不含账号、查询或片段的 HTTP(S) 地址") from exc
+    return value.rstrip("/")
+
+
+class NoRedirects(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # Never forward an employee identity to another URL, even on the same host.
+        return None
+
+
+def reject_json_constant(_value: str):
+    raise ValueError("non-finite JSON number")
+
+
+class SrmClient:
+    def __init__(self, api_base: str, user_id: str, timeout: float):
+        self.api_base = validate_api_base(api_base)
+        self.user_id = validate_identity(user_id)
+        self.timeout = timeout
+        self.opener = build_opener(NoRedirects())
+
+    def request(self, method: str, path: str, params: dict | None = None, payload: dict | None = None):
+        # Paths are built only by the seven fixed commands below.
+        url = self.api_base + path
+        values = {key: (str(value).lower() if isinstance(value, bool) else value)
+                  for key, value in (params or {}).items() if value is not None}
+        if values:
+            url += "?" + urlencode(values)
+        headers = {"X-User-Id": self.user_id, "X-Client-Source": "ai_skill", "Accept": "application/json"}
+        data = None
+        if payload is not None:
+            data = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            headers["Content-Type"] = "application/json; charset=utf-8"
+        req = Request(url, data=data, headers=headers, method=method)
+        try:
+            with self.opener.open(req, timeout=self.timeout) as response:
+                raw = response.read(MAX_RESPONSE_BYTES + 1)
+                if len(raw) > MAX_RESPONSE_BYTES:
+                    raise CliError("invalid_response", "SRM 响应过大，请缩小筛选范围")
+                try:
+                    declared_length = int(response.headers.get("Content-Length", ""))
+                except ValueError:
+                    declared_length = -1
+                if declared_length > MAX_RESPONSE_BYTES:
+                    raise CliError("invalid_response", "SRM 响应过大，请缩小筛选范围")
+                if declared_length >= 0 and len(raw) < declared_length:
+                    raise CliError("connection_error", "SRM 响应传输中断；写入未自动重试，请先核实结果")
+                try:
+                    decoded = json.loads(raw.decode("utf-8"), parse_constant=reject_json_constant)
+                except (UnicodeError, ValueError, RecursionError) as exc:
+                    raise CliError("invalid_response", "SRM 未返回有效 UTF-8 JSON") from exc
+                if not isinstance(decoded, (dict, list)):
+                    raise CliError("invalid_response", "SRM 返回的 JSON 结构无效")
+                return decoded
+        except HTTPError as exc:
+            if 300 <= exc.code < 400:
+                message = "SRM 返回重定向；为保护员工身份，CLI 不会跟随重定向"
+                code = "redirect_refused"
+            else:
+                code = "http_error"
+                message = {401: "员工身份无效或演示认证已关闭", 403: "当前员工无此操作权限",
+                           404: "供应商不存在或当前员工不可见", 409: "数据冲突，请核对后重试",
+                           422: "请求字段不符合 SRM 接口要求"}.get(exc.code, "SRM HTTP 请求失败")
+            # Do not echo arbitrary error bodies, URLs, headers, or submitted text.
+            exc.close()
+            raise CliError(code, message, exc.code) from exc
+        except (socket.timeout, TimeoutError) as exc:
+            raise CliError("timeout", "SRM 请求超时；写入未自动重试，请先核实结果") from exc
+        except (URLError, OSError, ValueError, HTTPException) as exc:
+            reason = getattr(exc, "reason", None)
+            if isinstance(reason, (socket.timeout, TimeoutError)):
+                raise CliError("timeout", "SRM 请求超时；写入未自动重试，请先核实结果") from exc
+            raise CliError("connection_error", "无法连接 SRM 服务，请检查服务地址、网络和证书") from exc
+
+
+def page_result(data, expected_page: int, expected_size: int) -> dict:
+    if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+        raise CliError("invalid_response", "SRM 分页响应缺少 items")
+    for key in ("total", "page", "page_size"):
+        value = data.get(key)
+        if isinstance(value, bool) or not isinstance(value, int) or value < (0 if key == "total" else 1):
+            raise CliError("invalid_response", "SRM 分页响应参数无效")
+    if not all(isinstance(row, dict) for row in data["items"]):
+        raise CliError("invalid_response", "SRM 分页记录格式无效")
+    if data["page"] != expected_page or data["page_size"] != expected_size:
+        raise CliError("invalid_response", "SRM 返回了错误的分页范围")
+    identities = [row.get("id") for row in data["items"]]
+    if any(isinstance(value, bool) or not isinstance(value, int) or not 0 < value <= MAX_ID for value in identities):
+        raise CliError("invalid_response", "SRM 分页记录 ID 无效")
+    if len(set(identities)) != len(identities):
+        raise CliError("invalid_response", "SRM 分页包含重复记录")
+    if len(identities) > expected_size or len(identities) > data["total"]:
+        raise CliError("invalid_response", "SRM 分页数量与总数不符")
+    return data
+
+
+def fetch_pages(client: SrmClient, path: str, params: dict, fetch_all: bool = False) -> dict:
+    page_size = params.get("page_size", 20)
+    initial = page_result(client.request("GET", path, params), params.get("page", 1), page_size)
+    if not fetch_all:
+        return initial
+    if params.get("page", 1) != 1:
+        raise CliError("invalid_arguments", "--all 必须从第 1 页开始")
+    initial_total = initial["total"]
+    pages = max(1, (initial_total + page_size - 1) // page_size)
+    if pages > MAX_ALL_PAGES:
+        raise CliError("result_limit", "匹配结果过多，请缩小筛选范围或手动分页")
+    items = list(initial["items"])
+    seen = {row["id"] for row in items}
+    for page in range(2, pages + 1):
+        response = page_result(client.request("GET", path, {**params, "page": page}), page, page_size)
+        if response["total"] != initial_total:
+            raise CliError("result_changed", "分页期间数据总数发生变化，请重新查询")
+        identities = {row["id"] for row in response["items"]}
+        if seen & identities:
+            raise CliError("result_changed", "分页期间出现重复记录，请重新查询")
+        seen.update(identities)
+        items.extend(response["items"])
+    if len(items) != initial_total:
+        raise CliError("invalid_response", "SRM 分页数据不完整，请重新查询")
+    return {**initial, "items": items, "all_pages": True, "pages_fetched": pages}
+
+
+def supplier_detail(client: SrmClient, args):
+    supplier_id = args.supplier_id
+    if supplier_id is None:
+        term = args.code if args.code is not None else args.name
+        key = "supplier_code" if args.code is not None else "supplier_name"
+        data = fetch_pages(client, "/api/suppliers", {"keyword": term, "page": 1, "page_size": 100}, True)
+        matches = [row for row in data["items"] if row.get(key) == term]
+        if not matches:
+            raise CliError("not_found", "未找到精确匹配且当前员工可见的供应商")
+        if len(matches) != 1:
+            raise CliError("ambiguous", "存在多个同名供应商，请使用唯一业务编码或本地 ID 查询")
+        supplier_id = matches[0].get("id")
+        if isinstance(supplier_id, bool) or not isinstance(supplier_id, int) or not 0 < supplier_id <= MAX_ID:
+            raise CliError("invalid_response", "SRM 返回的供应商 ID 无效")
+    data = client.request("GET", f"/api/suppliers/{supplier_id}")
+    if not isinstance(data, dict):
+        raise CliError("invalid_response", "SRM 详情结构无效")
+    if "followups" in data:
+        if not isinstance(data["followups"], list) or not all(isinstance(row, dict) for row in data["followups"]):
+            raise CliError("invalid_response", "SRM 跟进记录格式无效")
+        # The backend already orders by communication time; do not synthesize hidden data.
+        data["followups"] = data["followups"][:5]
+    return data
+
+
+def execute(client: SrmClient, args):
+    if args.command == "search-suppliers":
+        return fetch_pages(client, "/api/suppliers", {
+            "keyword": args.keyword, "supplier_type": args.supplier_type,
+            "stage": args.stage, "grade": args.grade, "page": args.page, "page_size": args.page_size,
+        }, args.all)
+    if args.command == "check-inventory":
+        return fetch_pages(client, "/api/suppliers/inventory", {
+            "sku": args.sku, "keyword": args.keyword, "only_qualified": args.only_qualified,
+            "page": args.page, "page_size": args.page_size,
+        }, args.all)
+    if args.command == "get-supplier-detail":
+        return supplier_detail(client, args)
+    if args.command == "get-supplier-alerts":
+        return client.request("GET", "/api/suppliers/alerts", {"expire_days": args.expire_days})
+    if args.command == "get-supplier-summary":
+        data = client.request("GET", "/api/suppliers/summary")
+        if args.dimension is not None:
+            if not isinstance(data, dict) or f"by_{args.dimension}" not in data:
+                raise CliError("invalid_response", "SRM 看板缺少请求的统计维度")
+            data = {**data, "dimension": args.dimension, "distribution": data[f"by_{args.dimension}"]}
+        return data
+    if args.command == "add-supplier-followup":
+        payload = {"followup_method": args.method, "content": args.content, "result": args.result}
+        for field in ("followup_date", "next_plan", "next_followup_at", "stage_after"):
+            if getattr(args, field) is not None:
+                payload[field] = getattr(args, field)
+        return client.request("POST", f"/api/suppliers/{args.supplier_id}/followups", payload=payload)
+    if args.command == "update-supplier-stage":
+        return client.request("POST", f"/api/suppliers/{args.supplier_id}/stage", payload={"stage": args.stage})
+    raise CliError("invalid_arguments", "未知命令")
+
+
+def build_parser() -> Parser:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--api-base", default=argparse.SUPPRESS,
+                        help="SRM 服务根地址；默认读取 SRM_API_BASE 或本机 8001")
+    common.add_argument("--user-id", default=argparse.SUPPRESS,
+                        help="当前员工工号/本地 ID；默认读取 SRM_USER_ID，无内置身份")
+    common.add_argument("--timeout", type=parse_timeout, default=argparse.SUPPRESS,
+                        help="HTTP 超时秒数，默认 15，最大 120")
+    parser = Parser(description="独立 SRM HTTP CLI，所有请求固定使用 ai_skill 来源", parents=[common])
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    def command(name: str, help_text: str):
+        return commands.add_parser(name, help=help_text, parents=[common])
+
+    def pagination(command_parser):
+        command_parser.add_argument("--page", type=integer_between(1, 1000000), default=1)
+        command_parser.add_argument("--page-size", type=integer_between(1, 100), default=20)
+        command_parser.add_argument("--all", action="store_true", help="读取所有分页；须从第 1 页开始")
+
+    search = command("search-suppliers", "按权限检索供应商")
+    search.add_argument("--keyword", type=text_between(1, 200))
+    search.add_argument("--type", dest="supplier_type", choices=SUPPLIER_TYPES)
+    search.add_argument("--stage", choices=ALL_STAGES)
+    search.add_argument("--grade", choices=GRADES)
+    pagination(search)
+
+    inventory = command("check-inventory", "按 SKU 或品名查参考库存与交期")
+    selector = inventory.add_mutually_exclusive_group(required=True)
+    selector.add_argument("--sku", type=text_between(1, 80))
+    selector.add_argument("--keyword", type=text_between(1, 200))
+    qualification = inventory.add_mutually_exclusive_group()
+    qualification.add_argument("--only-qualified", dest="only_qualified", action="store_true",
+                               help="仅合格准入且未暂停供货")
+    qualification.add_argument("--all-stages", dest="only_qualified", action="store_false",
+                               help="保留所有合作阶段（默认）")
+    inventory.set_defaults(only_qualified=False)
+    pagination(inventory)
+
+    detail = command("get-supplier-detail", "精确查唯一供应商，最多返回最近五条跟进")
+    selector = detail.add_mutually_exclusive_group(required=True)
+    selector.add_argument("--code", type=text_between(1, 200))
+    selector.add_argument("--name", type=text_between(1, 200))
+    selector.add_argument("--supplier-id", type=integer_between(1, MAX_ID))
+
+    alerts = command("get-supplier-alerts", "查询可见供应商预警")
+    alerts.add_argument("--expire-days", type=integer_between(0, 365), default=30)
+
+    summary = command("get-supplier-summary", "查询后端授权的看板汇总")
+    summary.add_argument("--dimension", choices=("type", "stage", "grade"))
+
+    followup = command("add-supplier-followup", "追加考察/沟通记录")
+    followup.add_argument("--supplier-id", type=integer_between(1, MAX_ID), required=True)
+    followup.add_argument("--method", choices=FOLLOWUP_METHODS, required=True)
+    followup.add_argument("--content", type=text_between(1, 20000), required=True)
+    followup.add_argument("--result", choices=FOLLOWUP_RESULTS, required=True)
+    followup.add_argument("--followup-date", type=parse_datetime)
+    followup.add_argument("--next-plan", type=text_between(1, 500))
+    followup.add_argument("--next-followup-at", type=parse_date)
+    followup.add_argument("--stage-after", choices=REGULAR_STAGES)
+
+    stage = command("update-supplier-stage", "更新常规合作阶段，禁止冻结停用")
+    stage.add_argument("--supplier-id", type=integer_between(1, MAX_ID), required=True)
+    stage.add_argument("--stage", choices=REGULAR_STAGES, required=True)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    # UTF-8 output stays machine-readable under Windows and from any directory.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="strict")
+    args = build_parser().parse_args(argv)
+    try:
+        if getattr(args, "all", False) and args.page != 1:
+            raise CliError("invalid_arguments", "--all 必须从第 1 页开始")
+        client = SrmClient(getattr(args, "api_base", os.environ.get("SRM_API_BASE", DEFAULT_API_BASE)),
+                           getattr(args, "user_id", os.environ.get("SRM_USER_ID")),
+                           getattr(args, "timeout", 15.0))
+        write_json(execute(client, args), sys.stdout)
+        return 0
+    except CliError as exc:
+        write_json(error_json(exc), sys.stderr)
+        return 2 if exc.code == "invalid_arguments" else 1
+    except BrokenPipeError:
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

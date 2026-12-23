@@ -1,0 +1,55 @@
+from datetime import date, datetime
+from decimal import Decimal
+from enum import Enum
+
+from sqlalchemy import inspect
+
+from backend.core.rbac import redact_followup, redact_item, redact_supplier
+
+
+def json_value(value):
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, (date, datetime)):
+        return value.isoformat()
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, dict):
+        return {k: json_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [json_value(v) for v in value]
+    return value
+
+
+def columns(entity):
+    return {column.key: json_value(getattr(entity, column.key)) for column in inspect(entity).mapper.column_attrs}
+
+
+def qualification_status(expiry, today=None):
+    today = today or date.today()
+    if expiry is None:
+        return "missing"
+    days = (expiry - today).days
+    return "expired" if days < 0 else "expiring" if days <= 30 else "valid"
+
+
+def item_data(actor, supplier, item, *, inventory=False):
+    data = columns(item)
+    data["lead_time_days"] = item.lead_time_days if item.lead_time_days is not None else supplier.lead_time_days
+    if inventory:
+        data.update(supplier_code=supplier.supplier_code, supplier_name=supplier.supplier_name,
+                    stage=json_value(supplier.stage), supplier_type=json_value(supplier.supplier_type))
+    return redact_item(actor, supplier, data)
+
+
+def supplier_data(actor, supplier, *, with_items=True, with_followups=False):
+    data = columns(supplier)
+    data["qualification_status"] = qualification_status(supplier.qualification_expire_at)
+    data["followup_overdue"] = bool(supplier.next_followup_at and supplier.next_followup_at < date.today()
+                                    and json_value(supplier.stage) != "冻结停用")
+    if with_items:
+        data["items"] = [item_data(actor, supplier, item) for item in supplier.items]
+    data = redact_supplier(actor, supplier, data)
+    if with_followups and actor.user.role.value not in {"salesperson", "marketing"}:
+        data["followups"] = [redact_followup(actor, supplier, columns(f)) for f in supplier.followups]
+    return data

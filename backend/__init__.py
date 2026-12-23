@@ -1,0 +1,1 @@
+"""Independent supplier management service."""

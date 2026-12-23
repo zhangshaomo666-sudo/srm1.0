@@ -1,0 +1,451 @@
+"""Exercise the portable CLI over real HTTP, including role and wire contracts.
+
+All writes use an ephemeral port and a temporary database. The user's running
+SRM service and the demonstration database are never touched by this suite.
+"""
+
+from contextlib import contextmanager
+from datetime import datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import threading
+import time
+from urllib.parse import parse_qs, urlsplit
+from zipfile import ZipFile
+
+import pytest
+from sqlalchemy import select
+import uvicorn
+
+from backend.core.config import Settings
+from backend.main import create_app
+from backend.models import AuditLog, Supplier, SupplierFollowup
+from backend.seed_data import seed_database
+
+
+ROOT = Path(__file__).resolve().parents[2]
+CLI = ROOT / "skill" / "srm_query.py"
+SENSITIVE = {"unit_cost", "payment_terms", "estimated_annual_amount", "contact_info", "remark"}
+
+
+@pytest.fixture
+def live_srm(tmp_path):
+    app = create_app(Settings(port=8001, database_url=f"sqlite:///{(tmp_path / 'cli.db').as_posix()}"))
+    requests = []
+
+    @app.middleware("http")
+    async def observe_request(request, call_next):
+        requests.append({"method": request.method, "path": request.url.path,
+                         "query": dict(request.query_params), "headers": dict(request.headers)})
+        return await call_next(request)
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port,
+                                          log_level="error", access_log=False))
+    thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 5
+        while not server.started and thread.is_alive() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert server.started, "temporary SRM server did not start"
+        with app.state.session_factory() as session:
+            seed_database(session)
+        yield {"url": f"http://127.0.0.1:{port}", "app": app,
+               "requests": requests, "cwd": tmp_path}
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5)
+        sock.close()
+        assert not thread.is_alive(), "temporary SRM server did not stop"
+
+
+def run_cli(args, *, url=None, user="EMP003", cwd=None, environment=None, script=CLI, python_args=()):
+    env = os.environ.copy()
+    env.pop("SRM_API_BASE", None)
+    env.pop("SRM_USER_ID", None)
+    env.update(PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+    if url is not None:
+        env["SRM_API_BASE"] = url
+    if user is not None:
+        env["SRM_USER_ID"] = user
+    if environment:
+        env.update(environment)
+    return subprocess.run([sys.executable, *python_args, str(script), *args], env=env, cwd=cwd,
+                          capture_output=True, text=True, encoding="utf-8", timeout=15)
+
+
+def success(process):
+    assert process.returncode == 0, process.stderr
+    assert process.stderr == ""
+    return json.loads(process.stdout)
+
+
+def failure(process, *, status=None):
+    assert process.returncode == 1, (process.returncode, process.stdout, process.stderr)
+    assert process.stdout == ""
+    error = json.loads(process.stderr)["error"]
+    if status is not None:
+        assert error["status"] == status
+    return error
+
+
+def assert_masked(value):
+    if isinstance(value, dict):
+        assert not SENSITIVE.intersection(value), value
+        for child in value.values():
+            assert_masked(child)
+    elif isinstance(value, list):
+        for child in value:
+            assert_masked(child)
+
+
+@pytest.mark.parametrize("user,can_see_cost", [("EMP003", True), ("EMP008", False)])
+def test_inventory_cli_real_http_roles(live_srm, user, can_see_cost):
+    data = success(run_cli(["check-inventory", "--sku", "SKU-A100", "--only-qualified",
+                            "--page-size", "100"], url=live_srm["url"], user=user, cwd=live_srm["cwd"]))
+    assert data["items"]
+    for row in data["items"]:
+        assert row["sku_code"] == "SKU-A100"
+        assert row["stage"] == "合格准入"
+        assert {"supplier_name", "available_stock", "moq", "lead_time_days"} <= row.keys()
+        assert ("unit_cost" in row) is can_see_cost
+    if not can_see_cost:
+        assert_masked(data)
+    assert live_srm["requests"]
+    assert all(r["headers"]["x-client-source"] == "ai_skill" for r in live_srm["requests"])
+    assert all(r["headers"]["x-user-id"] == user for r in live_srm["requests"])
+
+
+def test_inventory_keyword_and_pagination(live_srm):
+    data = success(run_cli(["check-inventory", "--keyword", "标准组件", "--page-size", "2", "--all"],
+                           url=live_srm["url"], user="EMP008"))
+    assert len(data["items"]) == data["total"] == 40
+    assert all("标准组件" in row["item_name"] for row in data["items"])
+    assert len({r["id"] for r in data["items"]}) == 40
+    assert len(live_srm["requests"]) == 20
+    assert_masked(data)
+
+
+def test_search_filters_are_encoded_and_sent_without_widening_scope(live_srm):
+    data = success(run_cli(["search-suppliers", "--keyword", "华东示例", "--type", "原材料",
+                            "--stage", "合格准入", "--grade", "A级核心", "--page-size", "1"],
+                           url=live_srm["url"], user="EMP004"))
+    assert data["items"][0]["supplier_code"] == "SUP-2026-0001"
+    query = live_srm["requests"][-1]["query"]
+    assert query["supplier_type"] == "原材料"
+    assert query["keyword"] == "华东示例"
+    assert query["stage"] == "合格准入"
+    assert query["grade"] == "A级核心"
+
+
+def test_search_all_respects_ai_buyer_scope(live_srm):
+    data = success(run_cli(["search-suppliers", "--all", "--page-size", "7"],
+                           url=live_srm["url"], user="EMP004"))
+    assert data["items"] and len(data["items"]) == data["total"]
+    assert all(row["owner_id"] == 4 for row in data["items"])
+    assert 2 not in {row["id"] for row in data["items"]}
+
+
+@pytest.mark.parametrize("selector", [["--code", "SUP-2026-0040"],
+                                      ["--name", "示例服务外包供应商40有限公司（脱敏）"]])
+def test_detail_uses_exact_identity_and_preserves_redaction(live_srm, selector):
+    data = success(run_cli(["get-supplier-detail", *selector], url=live_srm["url"], user="EMP008"))
+    assert data["supplier_code"] == "SUP-2026-0040"
+    assert data["items"]
+    assert "followups" not in data
+    assert_masked(data)
+
+
+def test_detail_exposes_only_latest_five_followups(live_srm):
+    with live_srm["app"].state.session_factory() as session:
+        for position in range(3):
+            session.add(SupplierFollowup(supplier_id=1, operator_id=4,
+                                         followup_date=datetime.now() + timedelta(seconds=position),
+                                         followup_method="电话", content=f"CLI timeline {position}", result="持续洽谈"))
+        session.commit()
+    data = success(run_cli(["get-supplier-detail", "--code", "SUP-2026-0001"], url=live_srm["url"]))
+    assert len(data["followups"]) == 5
+    dates = [row["followup_date"] for row in data["followups"]]
+    assert dates == sorted(dates, reverse=True)
+
+
+def test_detail_missing_and_ambiguous_do_not_choose_first(live_srm):
+    failure(run_cli(["get-supplier-detail", "--name", "不存在的企业"], url=live_srm["url"]))
+    with live_srm["app"].state.session_factory() as session:
+        session.get(Supplier, 3).supplier_name = "完全相同名称"
+        session.get(Supplier, 4).supplier_name = "完全相同名称"
+        session.commit()
+    failure(run_cli(["get-supplier-detail", "--name", "完全相同名称"], url=live_srm["url"]))
+    assert not any(row["path"] in {"/api/suppliers/3", "/api/suppliers/4"} for row in live_srm["requests"])
+
+
+def test_alerts_cli_passes_expiry_window_and_masks_sales(live_srm):
+    data = success(run_cli(["get-supplier-alerts", "--expire-days", "0"],
+                           url=live_srm["url"], user="EMP008"))
+    assert {"overdue", "qualification_expiring", "qualification_expired", "tight_inventory"} <= data.keys()
+    assert live_srm["requests"][-1]["query"]["expire_days"] == "0"
+    assert_masked(data)
+
+
+@pytest.mark.parametrize("dimension", ["type", "stage", "grade"])
+def test_summary_cli_dimension_and_role(live_srm, dimension):
+    data = success(run_cli(["get-supplier-summary", "--dimension", dimension], url=live_srm["url"]))
+    assert data["dimension"] == dimension
+    assert isinstance(data["distribution"], dict)
+    assert sum(data["distribution"].values()) == data["total"]
+    failure(run_cli(["get-supplier-summary", "--dimension", dimension],
+                    url=live_srm["url"], user="EMP008"), status=403)
+
+
+def test_append_and_stage_cli_record_ai_source(live_srm):
+    followup = success(run_cli(["add-supplier-followup", "--supplier-id", "1", "--method", "电话",
+                                "--content", "CLI验收核对库存", "--result", "持续洽谈",
+                                "--next-plan", "复核交期", "--next-followup-at", "2030-01-02"],
+                               url=live_srm["url"], user="EMP004"))
+    assert followup["content"] == "CLI验收核对库存"
+    assert followup["next_followup_at"] == "2030-01-02"
+    supplier = success(run_cli(["update-supplier-stage", "--supplier-id", "1", "--stage", "观察整改"],
+                               url=live_srm["url"], user="EMP004"))
+    assert supplier["stage"] == "观察整改"
+    with live_srm["app"].state.session_factory() as session:
+        logs = session.scalars(select(AuditLog)).all()
+        assert logs and all(log.client_source.value == "ai_skill" for log in logs)
+        assert any(log.target_type == "followup" for log in logs)
+        assert any("stage" in log.changes_json for log in logs)
+
+
+@pytest.mark.parametrize("args", [
+    ["add-supplier-followup", "--supplier-id", "1", "--method", "电话", "--content", "无权追加", "--result", "持续洽谈"],
+    ["update-supplier-stage", "--supplier-id", "1", "--stage", "观察整改"],
+])
+def test_sales_cli_writes_remain_denied(live_srm, args):
+    failure(run_cli(args, url=live_srm["url"], user="EMP008"), status=403)
+    with live_srm["app"].state.session_factory() as session:
+        assert not session.scalars(select(AuditLog)).all()
+
+
+@pytest.mark.parametrize("args", [
+    ["update-supplier-stage", "--supplier-id", "1", "--stage", "冻结停用"],
+    ["add-supplier-followup", "--supplier-id", "1", "--method", "电话", "--content", "绕过", "--result", "持续洽谈", "--stage-after", "冻结停用"],
+    ["delete-supplier", "--supplier-id", "1"],
+])
+def test_unsafe_commands_are_rejected_before_http(live_srm, args):
+    result = run_cli(args, url=live_srm["url"])
+    assert result.returncode == 2
+    assert not live_srm["requests"]
+
+
+def test_global_option_precedence_before_and_after_subcommand(live_srm):
+    data = success(run_cli(["--api-base", live_srm["url"], "--user-id", "EMP003", "--timeout", "2",
+                            "check-inventory", "--sku", "SKU-A100", "--user-id", "EMP008"],
+                           url="http://127.0.0.1:1", user="EMP999"))
+    assert data["items"]
+    assert_masked(data)
+    assert live_srm["requests"][-1]["headers"]["x-user-id"] == "EMP008"
+
+
+@pytest.mark.parametrize("args", [
+    ["check-inventory"], ["check-inventory", "--sku", "SKU-A100", "--keyword", "标准"],
+    ["check-inventory", "--sku", "SKU-A100", "--page-size", "101"],
+    ["check-inventory", "--sku", "SKU-A100", "--timeout", "nan"],
+    ["check-inventory", "--sku", "SKU-A100", "--timeout", "0"],
+    ["get-supplier-alerts", "--expire-days", "366"],
+])
+def test_invalid_arguments_stop_without_request(live_srm, args):
+    assert run_cli(args, url=live_srm["url"]).returncode == 2
+    assert not live_srm["requests"]
+
+
+def test_identity_is_required_and_unknown_identity_stays_unauthorized(live_srm):
+    result = run_cli(["search-suppliers"], url=live_srm["url"], user=None)
+    assert failure(result)["code"] == "configuration_error"
+    assert not live_srm["requests"]
+    failure(run_cli(["search-suppliers"], url=live_srm["url"], user="EMP999"), status=401)
+
+
+@contextmanager
+def http_stub(responder):
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.respond("GET")
+
+        def do_POST(self):
+            self.respond("POST")
+
+        def respond(self, method):
+            body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            requests.append({"method": method, "path": self.path, "headers": dict(self.headers), "body": body})
+            status, headers, body = responder(requests[-1])
+            self.send_response(status)
+            for key, value in headers.items():
+                self.send_header(key, value)
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                pass
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}", requests
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_redirect_does_not_forward_identity():
+    with http_stub(lambda _r: (200, {"Content-Type": "application/json"}, b"{}")) as (target, forwarded):
+        with http_stub(lambda _r: (302, {"Location": target + "/stolen"}, b"")) as (url, original):
+            failure(run_cli(["search-suppliers"], url=url))
+            assert len(original) == 1
+            assert not forwarded
+
+
+def test_non_json_server_response_is_a_controlled_error():
+    with http_stub(lambda _r: (200, {"Content-Type": "text/html"}, b"<html>proxy error</html>")) as (url, _):
+        error = failure(run_cli(["search-suppliers"], url=url))
+        assert error["message"]
+
+
+def test_timeout_and_connection_failure_are_controlled_errors():
+    def slow(_request):
+        time.sleep(0.3)
+        return 200, {"Content-Type": "application/json"}, b"{}"
+
+    with http_stub(slow) as (url, _):
+        failure(run_cli(["search-suppliers", "--timeout", "0.05"], url=url))
+    with socket.socket() as unavailable:
+        unavailable.bind(("127.0.0.1", 0))
+        url = f"http://127.0.0.1:{unavailable.getsockname()[1]}"
+        failure(run_cli(["search-suppliers", "--timeout", "0.2"], url=url))
+
+
+@pytest.mark.parametrize("url", ["file:///srm.db", "http://user:secret@example.com",
+                                 "http://example.com/?query=x", "http://example.com/#fragment"])
+def test_invalid_api_base_is_rejected(url):
+    result = run_cli(["search-suppliers"], url=url)
+    assert failure(result)["code"] == "configuration_error"
+    assert result.stdout == ""
+
+
+def test_detail_finds_exact_match_after_first_page():
+    def respond(request):
+        parsed = urlsplit(request["path"])
+        if parsed.path == "/api/suppliers/101":
+            result = {"id": 101, "supplier_name": "目标公司", "supplier_code": "SUP-2026-0101", "items": []}
+        else:
+            page = int(parse_qs(parsed.query)["page"][0])
+            items = ([{"id": i, "supplier_name": f"目标公司模糊{i}"} for i in range(1, 101)]
+                     if page == 1 else [{"id": 101, "supplier_name": "目标公司"}])
+            result = {"items": items, "total": 101, "page": page, "page_size": 100}
+        return 200, {"Content-Type": "application/json"}, json.dumps(result).encode()
+
+    with http_stub(respond) as (url, requests):
+        result = success(run_cli(["get-supplier-detail", "--name", "目标公司"], url=url))
+        assert result["id"] == 101
+        assert len(requests) == 3
+
+
+def test_all_pages_reject_changed_total_instead_of_claiming_complete():
+    def respond(request):
+        page = int(parse_qs(urlsplit(request["path"]).query)["page"][0])
+        result = {"items": [{"id": page}], "total": 2 if page == 1 else 3,
+                  "page": page, "page_size": 1}
+        return 200, {"Content-Type": "application/json"}, json.dumps(result).encode()
+
+    with http_stub(respond) as (url, requests):
+        assert failure(run_cli(["search-suppliers", "--all", "--page-size", "1"], url=url))["code"] == "result_changed"
+        assert len(requests) == 2
+
+
+def test_package_is_reproducible_safe_and_runs_without_backend(live_srm, tmp_path):
+    from scripts.package_srm_skill import build_package
+
+    archive = build_package(tmp_path / "dist-one")
+    other = build_package(tmp_path / "dist-two")
+    assert archive.read_bytes() == other.read_bytes()
+    extracted = tmp_path / "isolated-host"
+    with ZipFile(archive) as bundle:
+        assert bundle.testzip() is None
+        names = bundle.namelist()
+        assert {"srm-skill/SKILL.md", "srm-skill/srm_query.py"} <= set(names)
+        assert all(name in {"srm-skill/SKILL.md", "srm-skill/srm_query.py", "srm-skill/references/cli.md"}
+                   for name in names)
+        bundle.extractall(extracted)
+    script = extracted / "srm-skill" / "srm_query.py"
+    assert not list(extracted.rglob("*.db"))
+    assert not list(extracted.rglob(".env"))
+    assert not (extracted / "backend").exists()
+    assert run_cli(["--help"], script=script, cwd=extracted, python_args=("-I", "-S")).returncode == 0
+    data = success(run_cli(["check-inventory", "--sku", "SKU-A100", "--only-qualified"],
+                           url=live_srm["url"], user="EMP008", cwd=extracted, script=script,
+                           python_args=("-I", "-S")))
+    assert data["items"]
+    assert_masked(data)
+
+
+def test_readonly_acceptance_script_checks_both_roles(live_srm):
+    result = run_cli(["--api-base", live_srm["url"]],
+                     script=ROOT / "scripts" / "test_srm_skill_inventory.py", cwd=live_srm["cwd"])
+    report = success(result)
+    assert report["status"] == "passed"
+    assert report["manager"]["unit_cost_visible"] is True
+    assert report["sales"]["sensitive_fields_absent"] is True
+    assert report["sales"]["stock_and_delivery_visible"] is True
+    assert all(request["method"] == "GET" for request in live_srm["requests"])
+
+
+@pytest.mark.parametrize("number", ["NaN", "Infinity", "-Infinity"])
+def test_nonfinite_json_is_rejected_without_traceback(number):
+    body = ('{"items":[{"id":1,"available_stock":' + number + '}],'
+            '"total":1,"page":1,"page_size":20}').encode()
+    with http_stub(lambda _r: (200, {"Content-Type": "application/json"}, body)) as (url, requests):
+        error = failure(run_cli(["search-suppliers"], url=url))
+        assert error["code"] == "invalid_response"
+        assert len(requests) == 1
+
+
+@pytest.mark.parametrize("bad_page,second_id", [(1, 2), (2, 1)])
+def test_all_pages_reject_wrong_page_or_duplicate_items(bad_page, second_id):
+    def respond(request):
+        page = int(parse_qs(urlsplit(request["path"]).query)["page"][0])
+        data = {"items": [{"id": 1 if page == 1 else second_id}], "total": 2,
+                "page": page if page == 1 else bad_page, "page_size": 1}
+        return 200, {"Content-Type": "application/json"}, json.dumps(data).encode()
+
+    with http_stub(respond) as (url, requests):
+        failure(run_cli(["search-suppliers", "--all", "--page-size", "1"], url=url))
+        assert len(requests) == 2
+
+
+def test_truncated_http_response_is_controlled_and_not_retried():
+    body = json.dumps({"items": [{"id": 1}], "total": 1, "page": 1, "page_size": 20}).encode()
+    with http_stub(lambda _r: (200, {"Content-Length": str(len(body) + 500), "Content-Type": "application/json"}, body)) as (url, requests):
+        assert failure(run_cli(["search-suppliers"], url=url))["code"] == "connection_error"
+        assert len(requests) == 1
+
+
+def test_failed_append_is_not_automatically_retried():
+    with http_stub(lambda _r: (503, {"Content-Type": "application/json"}, b'{"detail":"temporarily unavailable"}')) as (url, requests):
+        failure(run_cli(["add-supplier-followup", "--supplier-id", "1", "--method", "电话",
+                         "--content", "不得重复写入", "--result", "持续洽谈"], url=url), status=503)
+        assert len(requests) == 1
+        assert requests[0]["method"] == "POST"
+        assert json.loads(requests[0]["body"])["content"] == "不得重复写入"
+
