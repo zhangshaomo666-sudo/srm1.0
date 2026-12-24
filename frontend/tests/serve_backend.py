@@ -46,7 +46,7 @@ def main() -> None:
         with app.state.session_factory() as session:
             seed_database(session)
         print(f"Disposable SRM browser fixtures: http://127.0.0.1:{args.port}", flush=True)
-        print("10 users / 40 suppliers / 120 items / 160 followups. Ctrl+C removes the temporary database.", flush=True)
+        print("10 users / 150 suppliers / 450 items / 600 followups. Ctrl+C removes the temporary database.", flush=True)
         try:
             uvicorn.run(app, host=settings.host, port=settings.port, access_log=False)
         finally:

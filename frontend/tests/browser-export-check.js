@@ -11,13 +11,22 @@ async (page) => {
   if (await page.getByRole('dialog').count()) await page.getByRole('button', { name: '关闭窗口', exact: true }).last().click()
   if (await nav('展开侧边栏').count()) await nav('展开侧边栏').click()
   if (await nav('供应商名录').getAttribute('aria-expanded') === 'false') await nav('供应商名录').click()
-  const sourceUrl = new URL('/api/suppliers?page=1&page_size=100', page.url())
-  const source = await page.request.get(sourceUrl.href, { headers: { 'X-User-Id': 'EMP003', 'X-Client-Source': 'web' } })
-  assert(source.ok(), 'Cannot load authorized export fixtures')
-  const sourceData = await source.json()
-  assert(sourceData.total <= 100, 'Export fixture exceeds one source page')
+  async function readSuppliers(filters = {}) {
+    const rows = []
+    for (let number = 1; ; number++) {
+      const url = new URL('/api/suppliers', page.url())
+      url.search = new URLSearchParams({ ...filters, page: String(number), page_size: '100' }).toString()
+      const response = await page.request.get(url.href, { headers: { 'X-User-Id': 'EMP003', 'X-Client-Source': 'web' } })
+      assert(response.ok(), `Source request failed for page ${number}`)
+      const data = await response.json()
+      rows.push(...data.items)
+      if (rows.length === data.total) return rows
+      assert(data.items.length > 0 && rows.length < data.total, 'Incomplete source pagination')
+    }
+  }
+  const sourceRows = await readSuppliers()
   const sample = predicate => {
-    const row = sourceData.items.find(predicate)
+    const row = sourceRows.find(predicate)
     assert(row, 'Export scope fixture missing')
     return row
   }
@@ -40,13 +49,7 @@ async (page) => {
     assert(await nav(label).getAttribute('aria-current') === 'page', `${label}: export secondary filter displaced scope`)
     const expected = new Map()
     for (const filter of branches) {
-      const url = new URL('/api/suppliers', page.url())
-      url.search = new URLSearchParams({ ...filter, ...secondary, page: '1', page_size: '100' }).toString()
-      const response = await page.request.get(url.href, { headers: { 'X-User-Id': 'EMP003', 'X-Client-Source': 'web' } })
-      assert(response.ok(), `${label}: source request failed`)
-      const data = await response.json()
-      assert(data.total <= 100, 'Export fixture exceeds one source page')
-      for (const row of data.items) expected.set(row.supplier_code, row)
+      for (const row of await readSuppliers({ ...filter, ...secondary })) expected.set(row.supplier_code, row)
     }
     const downloaded = page.waitForEvent('download')
     await page.getByRole('button', { name: '导出', exact: true }).click()

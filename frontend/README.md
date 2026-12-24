@@ -2,7 +2,7 @@
 
 Vue 3 + Vite + ECharts 工作台，通过 HTTP 对接 SRM API。开发端口为 `5174`，开发代理把 `/api` 转发到 `http://127.0.0.1:8001`。权限和脱敏以后端响应为准。
 
-界面采用紧凑 B2B 工作台布局，设计变量集中在 `src/styles.css`：工业深青 `#0F766E`、统一 `#E5E7EB` 细边框、6px 控件圆角和 8px 容器圆角。分组导航展开 234px、收起 60px，顶栏 52px，表格行高 44px；数值列右对齐，库存、MOQ、交期、金额及编码使用等宽数字。验收结果见 [VALIDATION.md](VALIDATION.md)。
+界面沿用紧凑 B2B 工作台布局，采用 TsingWin 紫 `#6A1B9A`、微薰衣草底色 `#F6F4FA`、`#EAE6F2` 细边框及 8px 圆角，设计变量集中在 `src/styles.css`。分组导航展开 234px、收起 60px，顶栏 52px，表格行高 44px。供应商名录为操作列保留固定宽度，数值列右对齐并使用等宽数字。验收结果见 [VALIDATION.md](VALIDATION.md)。
 
 ## 安装与启动
 

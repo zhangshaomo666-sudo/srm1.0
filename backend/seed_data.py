@@ -4,6 +4,7 @@ Run ``python -m backend.seed_data`` from the repository root. Dates are relative
 to today on the first insert; running again never rewrites user-edited rows.
 """
 
+from collections import Counter
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 
@@ -11,7 +12,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from backend.models import (
-    AuditLog, ClientSource, FollowupMethod, FollowupResult, Grade, ItemStatus,
+    AuditLog, FollowupMethod, FollowupResult, Grade, ItemStatus,
     Role, SourceChannel, Stage, Supplier, SupplierFollowup, SupplierItem,
     SupplierType, User,
 )
@@ -36,6 +37,49 @@ SKU_SPECS = (
     ("SKU-C300", "标准辅料C", "通用规格 100件/箱"),
 )
 
+ORIGINAL_SUPPLIER_COUNT = 40
+SEED_SUPPLIER_COUNT = 150
+
+CATEGORY_SKUS = {
+    SupplierType.RAW_MATERIAL: (("SKU-R110", "冷轧钢板", "SPCC 1.2mm"),
+                                ("SKU-R120", "铝合金型材", "6063-T5 40×40mm")),
+    SupplierType.OEM: (("SKU-P210", "机加工支架", "CNC 阳极氧化"),
+                       ("SKU-P220", "注塑护盖", "ABS 黑色")),
+    SupplierType.LOGISTICS: (("SKU-L310", "周转托盘", "1200×1000mm"),
+                             ("SKU-L320", "折叠周转箱", "600×400mm")),
+    SupplierType.CONSUMABLES: (("SKU-C410", "防护泡棉", "EPE 5mm"),
+                               ("SKU-C420", "密封胶带", "48mm×50m")),
+    SupplierType.OUTSOURCING: (("SKU-S510", "巡检服务包", "单站点/次"),
+                               ("SKU-S520", "设备维护包", "单台/次")),
+}
+
+COMPANY_REGIONS = (
+    "临浦", "宁川", "江宁", "东澜", "云溪", "泾南", "清源", "松阳",
+    "海陵", "越州", "南沄", "嘉泽", "锦川", "澄江", "北汀",
+)
+COMPANY_STEMS = ("澄岳", "岚序", "衡拓", "桐屿", "旭湾", "沅帆", "珩越", "岳序", "润峤", "砚川")
+COMPANY_TRADES = {
+    SupplierType.RAW_MATERIAL: "材料贸易",
+    SupplierType.OEM: "精密制造",
+    SupplierType.LOGISTICS: "物流仓储",
+    SupplierType.CONSUMABLES: "工业辅料",
+    SupplierType.OUTSOURCING: "运营服务",
+}
+ANCHOR_NAMES = {
+    1: "华东恒瑞原料有限公司",
+    2: "华东恒瑞原料有限责任公司",
+    39: "华东恒瑞原料贸易有限公司",
+    40: "宁浦启言运营服务有限公司",
+}
+CONTACT_SURNAMES = tuple("陈林周许赵孙李郑吴徐蒋何沈方梁")
+CONTACT_GIVEN_NAMES = ("敏", "晓宁", "志远", "佳慧", "子峰", "文婷", "嘉诚", "晓峰", "雅琴", "明宇")
+FOLLOWUP_NOTES = (
+    "已确认供货范围，约定提交资质文件与产能说明。",
+    "复核资质文件及供货条件，安排下一轮评审。",
+    "核对近期交付记录与参考库存，确认交期更新。",
+    "确认本周供货计划，约定下次核对交货排期。",
+)
+
 
 def seed_database(session: Session, *, base_date: date | None = None) -> None:
     """Add missing fixtures only; business edits and additional data survive."""
@@ -55,60 +99,89 @@ def seed_database(session: Session, *, base_date: date | None = None) -> None:
     stages = list(Stage)
     channels = list(SourceChannel)
     methods = list(FollowupMethod)
-    expiration_offsets = [-10, 0, 10, 30, 31, 90]
     anchor_expirations = {1: 10, 2: -1, 3: 30, 4: 31, 5: 0}
 
-    for number in range(1, 41):
-        code = f"SUP-2026-{number:04d}"
-        supplier = session.scalar(select(Supplier).where(Supplier.supplier_code == code))
+    codes = [f"SUP-2026-{number:04d}" for number in range(1, SEED_SUPPLIER_COUNT + 1)]
+    existing_suppliers = {row.supplier_code: row for row in session.scalars(
+        select(Supplier).where(Supplier.supplier_code.in_(codes))
+    )}
+    existing_ids = [row.id for row in existing_suppliers.values()]
+    existing_items = set(session.execute(select(SupplierItem.supplier_id, SupplierItem.sku_code).where(
+        SupplierItem.supplier_id.in_(existing_ids),
+    )))
+    existing_followups = set(session.execute(select(SupplierFollowup.supplier_id, SupplierFollowup.seed_key).where(
+        SupplierFollowup.supplier_id.in_(existing_ids), SupplierFollowup.seed_key.is_not(None),
+    )))
+    seeded_supplier_ids = {supplier_id for supplier_id, _ in existing_followups}
+    stage_counts = Counter()
+    for number, code in enumerate(codes, 1):
+        supplier = existing_suppliers.get(code)
         owner_id = 5 if number % 4 == 2 else 4
         department = "procurement_other" if owner_id == 5 else "procurement"
-        supplier_type = categories[(number - 1) // 8]
         needs_support = number == 1 or number % 5 == 0
-        stage = Stage.QUALIFIED if number == 1 or number % 4 == 0 else stages[(number - 1) % len(stages)]
-        name = f"示例{supplier_type.value}供应商{number:02d}有限公司（脱敏）"
-        if number == 1:
-            name = "华东示例原料有限公司"
-        elif number == 2:
-            name = "华东示例原料有限责任公司"
-        elif number == 39:
-            name = "华东示例原料有限公司（历史查重样本）"
-        next_date = today + timedelta(days=-1 if number == 1 else number % 11 - 5)
-        expiry_offset = anchor_expirations.get(number, expiration_offsets[(number - 1) % len(expiration_offsets)])
+        if number <= ORIGINAL_SUPPLIER_COUNT:
+            supplier_type = categories[(number - 1) // 8]
+            stage = Stage.QUALIFIED if number == 1 or number % 4 == 0 else stages[(number - 1) % len(stages)]
+            sku_specs = SKU_SPECS
+        else:
+            supplier_type = categories[(number - ORIGINAL_SUPPLIER_COUNT - 1) % len(categories)]
+            stage = min(stages, key=lambda value: stage_counts[value])
+            sku_specs = (SKU_SPECS[0], *CATEGORY_SKUS[supplier_type])
+        stage_counts[stage] += 1
+        name_group, region_index = divmod(number - 1, len(COMPANY_REGIONS))
+        stem_index = (name_group + region_index) % len(COMPANY_STEMS)
+        name = ANCHOR_NAMES.get(number, (
+            f"{COMPANY_REGIONS[region_index]}{COMPANY_STEMS[stem_index]}"
+            f"{COMPANY_TRADES[supplier_type]}有限公司"
+        ))
+        if (supplier is not None and number > ORIGINAL_SUPPLIER_COUNT
+                and supplier.id not in seeded_supplier_ids and supplier.supplier_name != name):
+            # A supplier created before the fixture expansion may already use this code.
+            continue
+        followup_offset = 2 + number % 19
+        if number % 5 == 1 and stage != Stage.FROZEN:
+            followup_offset = -1 - number // 5 % 7
+        next_date = today + timedelta(days=followup_offset)
+        expiry_offset = 75 + number * 17 % 250
+        if number % 6 == 0:
+            expiry_offset = -3 if number % 24 == 0 else 5 + number % 19
+        expiry_offset = anchor_expirations.get(number, expiry_offset)
         if supplier is None:
             supplier = Supplier(
                 supplier_code=code, supplier_name=name, supplier_type=supplier_type,
                 grade=grades[(number - 1) % len(grades)], stage=stage,
-                contact_name=f"联系人{number:02d}（脱敏）/采购接口人",
+                contact_name=f"{CONTACT_SURNAMES[region_index]}{CONTACT_GIVEN_NAMES[stem_index]}",
                 contact_info=f"138****{(2 if number == 39 else number):04d}; vendor{(2 if number == 39 else number):02d}@example.invalid",
                 owner_id=owner_id, collaborator_ids=[4] if number == 2 else [],
                 department_id=department, source_channel=channels[(number - 1) % len(channels)],
                 lead_time_days=3 + number % 12,
-                payment_terms=f"月结{30 if number % 2 else 60}天（虚构）",
+                payment_terms=f"月结{30 if number % 2 else 60}天",
                 estimated_annual_amount=Decimal(number * 12).quantize(Decimal("0.01")),
                 qualification_expire_at=today + timedelta(days=expiry_offset),
                 need_support=needs_support,
-                support_detail="请核验质量体系及合同模板（虚构支持事项）" if needs_support else None,
+                support_detail="请复核质量体系及合同条款" if needs_support else None,
                 support_assignee_id=(6 if number == 1 or number % 2 else 7) if needs_support else None,
                 last_followup_at=now - timedelta(days=2 + number % 3),
                 next_followup_at=next_date,
-                remark=f"虚构示例{number:02d}：报价底线仅用于权限测试。",
+                remark="批量订单按季度复核报价及交期。",
                 created_at=now - timedelta(days=90), updated_at=now,
             )
             session.add(supplier)
             session.flush()
 
-        for position, (sku, item_name, spec) in enumerate(SKU_SPECS):
-            item = session.scalar(select(SupplierItem).where(
-                SupplierItem.supplier_id == supplier.id, SupplierItem.sku_code == sku,
-            ))
-            if item is not None:
+        for position, (sku, item_name, spec) in enumerate(sku_specs):
+            if (supplier.id, sku) in existing_items:
                 continue
-            tight = (number + position) % 7 == 1
+            tight = (number * len(sku_specs) + position) % 11 in (3, 9)
             paused = stage == Stage.FROZEN and position == 2
+            stock = 200 + number * 25 + position * 10
+            if paused:
+                stock = 0
+            elif tight:
+                stock = 14 + (number + position) % 9
             session.add(SupplierItem(
                 supplier_id=supplier.id, sku_code=sku, item_name=item_name,
-                spec=spec, available_stock=0 if paused else (15 if tight else 200 + number * 25 + position * 10),
+                spec=spec, available_stock=stock,
                 moq=10 if position == 0 else 1,
                 lead_time_days=None if position == 0 else 5 + position + number % 4,
                 unit_cost=Decimal("12.50") + Decimal(number + position),
@@ -118,17 +191,16 @@ def seed_database(session: Session, *, base_date: date | None = None) -> None:
 
         for position, days_ago in enumerate([45, 25, 10, 2 + number % 3], 1):
             key = f"srm-fixture-{number:04d}-{position}"
-            if session.scalar(select(SupplierFollowup.id).where(SupplierFollowup.seed_key == key)) is not None:
+            if (supplier.id, key) in existing_followups:
                 continue
             latest = position == 4
             session.add(SupplierFollowup(
                 supplier_id=supplier.id, operator_id=owner_id,
                 followup_date=now - timedelta(days=days_ago),
                 followup_method=methods[(number + position - 2) % len(methods)],
-                content=f"虚构考察记录{number:02d}/{position}：核对资质、打样结论与参考库存。"
-                        + ("已提交质量/法务评审支持。" if latest and needs_support else ""),
+                content=FOLLOWUP_NOTES[position - 1] + ("已提交质量或法务评审。" if latest and needs_support else ""),
                 result=FollowupResult.QUALIFIED if latest and stage == Stage.QUALIFIED else FollowupResult.NEGOTIATING,
-                next_plan="按约定复核资质并确认交货排期（演示）",
+                next_plan="按约定复核资质并确认交货排期",
                 next_followup_at=next_date if latest else today - timedelta(days=days_ago - 3),
                 stage_after=stage if latest else Stage.QUALIFICATION_REVIEW,
                 seed_key=key,

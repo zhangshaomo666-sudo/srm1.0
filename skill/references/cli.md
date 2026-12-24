@@ -4,24 +4,23 @@
 
 ## 配置与输出
 
+将 [config.example.json](../config.example.json) 复制为 `srm_query.py` 同级的 `config.json`，把 `api_base_url` 填成远程运行环境可访问的 SRM 地址。`default_user_id` 为可选字符串，由部署者设置为已确认的授权身份。省略该字段或设为 `null`，且未指定参数或环境工号时，使用演示业务员 `EMP008`。ZIP 只包含配置模板。
+
 ```powershell
-$env:SRM_API_BASE = 'http://127.0.0.1:8001'
-# 仅使用当前用户已经确认的工号；此值不应由助理猜测或提升。
-$env:SRM_USER_ID = 'EMP008'
+Copy-Item .\config.example.json .\config.json
+# 首次部署时在 config.json 中填写可访问的服务地址。
 python .\srm_query.py check-inventory --sku SKU-A100 --only-qualified --all
 ```
 
-远程部署将 `SRM_API_BASE` 改为服务实际地址。脚本不启动后端、不读取 `.env`、不连接 SQLite。示例身份 `EMP008` 为已知演示业务员，只用于当前确实采用该演示身份的会话。
-
 | 通用参数 | 行为 |
 | --- | --- |
-| `--api-base URL` | 覆盖 `SRM_API_BASE`；默认 `http://127.0.0.1:8001` |
-| `--user-id ID` | 覆盖 `SRM_USER_ID`；身份无默认值 |
+| `--api-base URL` | 依次使用参数、`SRM_API_BASE`、`config.json` 的 `api_base_url`、`http://127.0.0.1:8001` |
+| `--user-id ID` | 依次使用参数、`SRM_USER_ID`、`config.json` 的 `default_user_id`、演示业务员 `EMP008` |
 | `--timeout SECONDS` | 每次 HTTP 请求超时；默认 15 秒，须为大于 0 且不超过 120 的有限数值 |
 
-通用参数可放在子命令前或后。请求来源固定为 `ai_skill`，没有来源覆盖参数。脚本拒绝 URL 内嵌用户名密码、查询串、片段和重定向，避免身份被转发到其他地址。
+通用参数可放在子命令前或后。请求来源固定为 `ai_skill`。配置错误或后端拒绝时，修正部署配置或报告权限限制，禁止改用其他工号重试。脚本拒绝 URL 内嵌用户名密码、查询串、片段和重定向。实际配置文件应保存在部署环境。
 
-成功：标准输出仅含 UTF-8 JSON，退出码 `0`。请求或业务失败：标准错误输出为 `{"error":{"code":"...","message":"..."}}`，可能包含 HTTP `status`，退出码 `1`。命令或参数错误退出码 `2`，通过 `--help` 查看用法。网络失败不会自动重试写入。
+成功时标准输出为单个 UTF-8 JSON 对象，退出码 `0`，顶层 `request_user_id` 为请求实际使用的工号或本地 ID。请求或业务失败时标准错误输出 JSON，包含 `error` 和已确定时的 `request_user_id`。HTTP 错误包含 `error.status`。命令或参数错误退出码 `2`，通过 `--help` 查看用法。网络失败不会自动重试写入。助理在回复末尾用 `request_user_id` 标注当前使用的身份。
 
 ## 查询命令
 
@@ -30,11 +29,13 @@ python srm_query.py search-suppliers --keyword 原料 --type 原材料 --stage �
 python srm_query.py check-inventory --sku SKU-A100 --only-qualified --all
 python srm_query.py check-inventory --keyword 标准组件 --only-qualified --all
 python srm_query.py get-supplier-detail --code SUP-2026-0001
-python srm_query.py get-supplier-detail --name 华东示例原料有限公司
+python srm_query.py get-supplier-detail --name 华东恒瑞原料有限公司
 python srm_query.py get-supplier-detail --supplier-id 1
 python srm_query.py get-supplier-alerts --expire-days 30
 python srm_query.py get-supplier-summary --dimension type
 ```
+
+v1.0 本地种子库含 150 家供应商和 450 条供货目录。`SUP-2026-0001` 对应华东恒瑞原料有限公司。上述查询的结果数量取决于当前账号权限与筛选条件。
 
 - `search-suppliers` 的筛选均可省略；`--type` 可选 `原材料`、`代工生产`、`物流仓储`、`耗材辅料`、`服务外包`。`--grade` 可选 `A级核心`、`B级常规`、`C级备选`、`待评估`。`--stage` 可用于查询冻结档案，但不能据此执行冻结。
 - `check-inventory` 必须且只能传 `--sku` 或 `--keyword`。默认不限制阶段；`--only-qualified` 仅返回合格准入且未暂停供货的物料，**不会过滤资质过期或临期供应商**；与 `--all-stages` 互斥。品名搜索也可能返回 SKU 匹配结果，核对每条 `sku_code`。形成供货建议或需求满足方案前，必须通过 `get-supplier-alerts` 按 `supplier_id` 核对资质与逾期跟进风险，或逐一查询详情完成同等核对；过期来源标注待核验，不视为无风险采购来源。

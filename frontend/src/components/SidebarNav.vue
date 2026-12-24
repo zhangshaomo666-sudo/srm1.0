@@ -119,8 +119,9 @@ onBeforeUnmount(() => { document.removeEventListener('pointerdown', dismissOnOut
 
 <template>
   <aside :class="['sidebar', { 'is-collapsed': collapsed }]" aria-label="供应商管理导航">
-    <a class="brand" href="#" aria-label="供应商管理首页" :title="collapsed ? '供应商管理' : undefined" @click.prevent="emit('navigate', { view: isAdmin(user) ? 'audit' : 'overview' })">
-      <Icon name="box" :size="20" /><span>供应商管理</span>
+    <a class="brand" href="#" aria-label="TsingWin 供应商管理首页" :title="collapsed ? 'TsingWin · 供应商管理' : undefined" @click.prevent="emit('navigate', { view: isAdmin(user) ? 'audit' : 'overview' })">
+      <Icon name="box" :size="22" />
+      <span class="brand-name">TsingWin</span><span class="brand-module">供应商管理</span>
     </a>
     <nav class="main-nav" aria-label="主导航">
       <section v-for="group in groups" :key="group.key" class="nav-group" :aria-label="group.title">
@@ -154,19 +155,26 @@ onBeforeUnmount(() => { document.removeEventListener('pointerdown', dismissOnOut
 
 <style scoped>
 .sidebar { width: 234px; height: 100dvh; position: fixed; inset: 0 auto 0 0; z-index: 20; display: flex; flex-direction: column; background: var(--surface); border-right: 1px solid var(--border); }
-.brand { height: 52px; min-height: 52px; padding: 0 18px; display: flex; align-items: center; gap: 9px; text-decoration: none; color: var(--text-primary); font-size: 15px; font-weight: 600; white-space: nowrap; }
-.brand svg { flex-shrink: 0; color: var(--primary); }
+.brand { height: 52px; min-height: 52px; padding: 0 14px; display: flex; align-items: center; gap: 8px; text-decoration: none; color: var(--primary); white-space: nowrap; background: var(--surface-secondary); border-bottom: 1px solid var(--border); }
+.brand svg { flex-shrink: 0; }
+.brand-name { font-size: 18px; font-weight: 750; }
+.brand-module { padding-left: 8px; border-left: 1px solid var(--control-border); font-size: 12px; font-weight: 500; color: var(--text-secondary); }
 .main-nav { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; display: block; padding: 14px 10px 12px; scrollbar-width: thin; }
 .nav-group + .nav-group { margin-top: 16px; }
-.group-heading { margin: 0 0 5px; padding: 0 12px; font-size: 12px; line-height: 20px; color: var(--text-secondary); font-weight: 400; }
-.nav-item { display: flex; align-items: center; gap: 9px; width: 100%; height: 34px; min-height: 34px; padding: 0 12px; border: 0; border-radius: 6px; background: transparent; color: var(--text); text-align: left; font-size: 13px; font-weight: 400; white-space: nowrap; }
+.group-heading { margin: 0 0 5px; padding: 0 12px; font-size: 12px; line-height: 20px; color: var(--group-heading); font-weight: 400; }
+.nav-item { display: flex; align-items: center; gap: 9px; width: 100%; height: 34px; min-height: 34px; padding: 0 12px; border: 0; border-radius: var(--control-radius); background: transparent; color: var(--text); text-align: left; font-size: 13px; font-weight: 400; white-space: nowrap; }
 .nav-item svg { flex-shrink: 0; color: var(--text-secondary); }
-.nav-item:hover { background: var(--surface-secondary); color: var(--text-primary); }
-.nav-item.active { color: var(--primary); background: var(--selected); font-weight: 500; }
+.nav-item:hover { background: var(--row-hover); color: var(--primary); }
+.nav-item.active { color: var(--primary); background: var(--selected); font-weight: 600; }
 .nav-item.active > svg { color: var(--primary); }
+.nav-item[aria-current='page']:not(.nav-child) { color: var(--surface); background: var(--primary); }
+.nav-item[aria-current='page']:not(.nav-child):hover { background: var(--primary-hover); }
+.nav-item[aria-current='page']:not(.nav-child):active { background: var(--primary-pressed); }
+.nav-item[aria-current='page']:not(.nav-child) > svg { color: inherit; }
 .nav-label { overflow: hidden; text-overflow: ellipsis; }
 .nav-count { margin-left: auto; color: var(--text-secondary); font-size: 12px; font-weight: 400; font-variant-numeric: tabular-nums; }
 .nav-count.warning { color: var(--warning); }
+.nav-item.active .nav-count { color: inherit; }
 .tree-chevron { margin-left: auto; transition: transform 120ms; }
 .tree-chevron.expanded { transform: rotate(90deg); }
 .nav-children { position: relative; margin: 2px 0 3px 20px; padding-left: 5px; }
@@ -184,6 +192,7 @@ onBeforeUnmount(() => { document.removeEventListener('pointerdown', dismissOnOut
 .is-collapsed .nav-item { position: relative; justify-content: center; padding: 0; height: 36px; }
 .is-collapsed .nav-count { position: absolute; right: 0; top: 0; min-width: 12px; padding: 0 2px; color: var(--text-secondary); background: var(--surface); font-size: 12px; line-height: 14px; border-radius: 6px; }
 .is-collapsed .nav-count.warning { color: var(--warning); }
+.is-collapsed .nav-item[aria-current='page'] .nav-count { background: var(--primary); color: var(--surface); }
 .is-collapsed .sidebar-footer { padding: 8px; }
 .is-collapsed .collapse-button { justify-content: center; padding: 0; }
 .nav-flyout { position: fixed; left: 64px; z-index: 30; width: 190px; padding: 6px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }

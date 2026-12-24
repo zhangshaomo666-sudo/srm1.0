@@ -150,7 +150,7 @@ fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
 .required { color: var(--danger,#DC2626); }
 .choice-list { display: flex; flex-wrap: wrap; gap: 8px 14px; padding: 6px 0; }
 .checkbox-label { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; }
-.checkbox-label input { width: 15px; height: 15px; min-height: 15px; accent-color: var(--primary,#0F766E); }
+.checkbox-label input { width: 15px; height: 15px; min-height: 15px; accent-color: var(--primary,#6A1B9A); }
 .duplicate-list { padding-left: 18px; margin: 6px 0; line-height: 1.6; }
 .notice { display: block; }
 .notice p { margin: 5px 0 0; }

@@ -1,11 +1,12 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { init, use } from 'echarts/core'
-import { FunnelChart, PieChart } from 'echarts/charts'
+import { PieChart } from 'echarts/charts'
 import { GraphicComponent, LegendComponent, TooltipComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
+import { STAGES } from '../lib/domain.js'
 
-use([FunnelChart, PieChart, GraphicComponent, LegendComponent, TooltipComponent, CanvasRenderer])
+use([PieChart, GraphicComponent, LegendComponent, TooltipComponent, CanvasRenderer])
 
 const props = defineProps({
   summary: { type: Object, default: null },
@@ -13,72 +14,55 @@ const props = defineProps({
 })
 const emit = defineEmits(['navigate-stage', 'navigate-type', 'navigate-grade'])
 
-const stageElement = ref(null)
 const distributionElement = ref(null)
 const distributionMode = ref('type')
-const stages = ['初次寻源', '资质初审', '打样评测', '商务议价', '合格准入', '观察整改', '冻结停用']
-const stageColors = ['#cbd5e1', '#b8c6d5', '#9fb2c4', '#7d99aa', '#0f766e', '#b45309', '#dc2626']
-const palette = ['#0f766e', '#3f8f89', '#6ba7a3', '#94b8b5', '#64748b']
-const fontFamily = 'system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif'
+const lavender = ['--chart-lavender', '--chart-lilac', '--chart-mauve', '--chart-violet']
+const stageColors = [...lavender, '--primary', '--warning', '--danger']
+const stageRows = computed(() => STAGES.map((name, index) => ({
+  name,
+  count: Number(props.summary?.by_stage?.[name]) || 0,
+  color: stageColors[index],
+})))
+const maxStageCount = computed(() => Math.max(1, ...stageRows.value.map(stage => stage.count)))
 const total = computed(() => Number(props.summary?.total) || 0)
 const hasData = computed(() => total.value > 0)
-let stageChart
 let distributionChart
 let observer
 let destroyed = false
 
 function draw() {
-  if (destroyed || !stageChart || !distributionChart) return
-  const stageCounts = props.summary?.by_stage || {}
-  stageChart.setOption({
-    animationDuration: 380,
-    textStyle: { fontFamily, fontSize: 12, color: '#6B7280' },
-    tooltip: { trigger: 'item', renderMode: 'richText', formatter: '{b}：{c} 家', textStyle: { fontSize: 12 } },
-    series: [{
-      type: 'funnel',
-      top: 10,
-      bottom: 10,
-      left: '13%',
-      width: '53%',
-      min: 0,
-      max: Math.max(1, ...Object.values(stageCounts).map(Number)),
-      minSize: '7%',
-      maxSize: '100%',
-      sort: 'none',
-      gap: 5,
-      label: { position: 'right', formatter: '{b}   {c}', fontSize: 12, color: '#6B7280' },
-      labelLine: { length: 12, lineStyle: { color: '#E5E7EB' } },
-      itemStyle: { borderWidth: 1, borderColor: '#ffffff', opacity: 0.96 },
-      emphasis: { label: { fontSize: 12, fontWeight: 600 }, itemStyle: { opacity: 1 } },
-      data: stages.map((name, index) => ({ name, value: Number(stageCounts[name]) || 0, itemStyle: { color: stageColors[index] } })),
-    }],
-  }, { notMerge: true })
+  if (destroyed || !distributionChart) return
+  const style = getComputedStyle(distributionElement.value)
+  const token = name => style.getPropertyValue(name).trim()
+  const fontFamily = token('--font-sans')
+  const textColor = token('--text-secondary')
+  const surface = token('--surface')
 
   const values = props.summary?.[distributionMode.value === 'type' ? 'by_type' : 'by_grade'] || {}
   const data = Object.entries(values).map(([name, count]) => ({ name, value: Number(count) || 0 }))
   distributionChart.setOption({
     animationDuration: 380,
-    color: palette,
-    textStyle: { fontFamily, fontSize: 12, color: '#6B7280' },
+    color: [token('--primary'), ...lavender.map(token).reverse()],
+    textStyle: { fontFamily, fontSize: 12, color: textColor },
     tooltip: { trigger: 'item', renderMode: 'richText', formatter: '{b}：{c} 家（{d}%）', textStyle: { fontSize: 12 } },
     legend: {
       orient: 'vertical', right: '5%', top: 'center', itemWidth: 9, itemHeight: 9,
       icon: 'circle', itemGap: 17,
-      textStyle: { fontFamily, fontSize: 12, color: '#6B7280' },
+      textStyle: { fontFamily, fontSize: 12, color: textColor },
       formatter: (name) => `${name}    ${values[name] ?? 0}`,
     },
     series: [{
       type: 'pie', radius: ['53%', '75%'], center: ['30%', '50%'],
       avoidLabelOverlap: true, label: { show: false }, labelLine: { show: false },
-      itemStyle: { borderColor: '#fff', borderWidth: 2 },
+      itemStyle: { borderColor: surface, borderWidth: 2 },
       emphasis: { scaleSize: 5, label: { show: false } },
       data,
     }],
     graphic: [{
       type: 'group', left: '30%', top: 'center', bounding: 'raw',
       children: [
-        { type: 'text', left: 'center', top: -22, style: { text: String(total.value), fill: '#111827', font: `600 24px ${fontFamily}`, align: 'center' } },
-        { type: 'text', left: 'center', top: 15, style: { text: '供应商', fill: '#6B7280', font: `12px ${fontFamily}`, align: 'center' } },
+        { type: 'text', left: 'center', top: -22, style: { text: String(total.value), fill: token('--text-primary'), font: `600 24px ${fontFamily}`, align: 'center' } },
+        { type: 'text', left: 'center', top: 15, style: { text: '供应商', fill: textColor, font: `12px ${fontFamily}`, align: 'center' } },
       ],
     }],
   }, { notMerge: true })
@@ -86,16 +70,11 @@ function draw() {
 }
 
 function resize() {
-  stageChart?.resize()
   distributionChart?.resize()
 }
 
 onMounted(() => {
-  stageChart = init(stageElement.value)
   distributionChart = init(distributionElement.value)
-  stageChart.on('click', params => {
-    if (!props.loading && stages.includes(params.name) && Number(params.value) > 0) emit('navigate-stage', params.name)
-  })
   distributionChart.on('click', params => {
     const values = props.summary?.[distributionMode.value === 'type' ? 'by_type' : 'by_grade'] || {}
     if (!props.loading && Object.hasOwn(values, params.name) && Number(params.value) > 0) {
@@ -104,7 +83,6 @@ onMounted(() => {
   })
   if (typeof ResizeObserver !== 'undefined') {
     observer = new ResizeObserver(resize)
-    observer.observe(stageElement.value)
     observer.observe(distributionElement.value)
   }
   window.addEventListener('resize', resize)
@@ -120,7 +98,6 @@ onBeforeUnmount(() => {
   destroyed = true
   observer?.disconnect()
   window.removeEventListener('resize', resize)
-  stageChart?.dispose()
   distributionChart?.dispose()
 })
 </script>
@@ -132,8 +109,18 @@ onBeforeUnmount(() => {
         <div><h2 class="panel-title">准入进展</h2></div>
         <span class="chart-context">{{ total }} 家</span>
       </header>
-      <div class="chart-body">
-        <div ref="stageElement" class="chart-canvas" role="img" aria-label="供应商按合作阶段分布漏斗图" :class="{ 'chart-dimmed': !hasData || loading }"></div>
+      <div class="chart-body stage-chart-body">
+        <ul v-if="hasData && !loading" class="stage-bars" aria-label="供应商按合作阶段分布">
+          <li v-for="stage in stageRows" :key="stage.name">
+            <button type="button" class="stage-row" :disabled="!stage.count" :aria-label="`${stage.name} ${stage.count} 家`" @click="emit('navigate-stage', stage.name)">
+              <span class="stage-name">{{ stage.name }}</span>
+              <span class="stage-measure">
+                <span class="stage-bar" :style="{ width: `${stage.count / maxStageCount * 100}%`, backgroundColor: `var(${stage.color})` }"></span>
+                <span class="stage-count">{{ stage.count }}</span>
+              </span>
+            </button>
+          </li>
+        </ul>
         <div v-if="loading" class="chart-overlay" role="status">加载中…</div>
         <div v-else-if="!hasData" class="chart-overlay">暂无数据</div>
       </div>
@@ -159,14 +146,23 @@ onBeforeUnmount(() => {
 .dashboard-charts { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .chart-card { min-width: 0; overflow: hidden; border-radius: 8px; }
 .chart-heading { padding: 10px 14px; min-height: 42px; }
-.chart-context { font-size: 12px; color: #6b7280; font-variant-numeric: tabular-nums; }
+.chart-context { font-size: 12px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
 .chart-body { position: relative; padding: 0 10px 8px; }
 .chart-canvas { width: 100%; height: 172px; }
+.stage-chart-body { min-height: 180px; padding-inline: 14px; }
+.stage-bars { display: grid; gap: 3px; margin: 0; padding: 2px 0; list-style: none; }
+.stage-row { display: grid; grid-template-columns: 4em minmax(0, 1fr); align-items: center; gap: 12px; width: 100%; height: 21px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: var(--text-secondary); text-align: left; font-size: 12px; }
+.stage-row:hover:not(:disabled) { background: var(--row-hover); }
+.stage-row:disabled { opacity: 1; cursor: default; }
+.stage-name { white-space: nowrap; }
+.stage-measure { display: flex; align-items: center; gap: 7px; padding-right: 6ch; }
+.stage-bar { height: 10px; flex-shrink: 0; border-radius: 3px; }
+.stage-count { color: var(--text); font-variant-numeric: tabular-nums; }
 .chart-dimmed { opacity: 0.15; }
-.chart-overlay { position: absolute; inset: 0; display: grid; place-items: center; color: #6b7280; font-size: 13px; pointer-events: none; }
-.chart-switch { display: inline-flex; border: 1px solid #e5e7eb; background: #f9fafb; border-radius: 6px; padding: 2px; }
-.chart-switch button { border: 0; background: transparent; padding: 4px 10px; border-radius: 6px; color: #6b7280; font: inherit; font-size: 12px; cursor: pointer; line-height: 1.35; }
-.chart-switch button.active { background: #f0fdfa; color: #0f766e; font-weight: 600; }
-.chart-switch button:focus-visible { outline: 2px solid #0f766e; outline-offset: 2px; }
+.chart-overlay { position: absolute; inset: 0; display: grid; place-items: center; color: var(--text-secondary); font-size: 13px; pointer-events: none; }
+.chart-switch { display: inline-flex; border: 1px solid var(--control-border); background: var(--surface-secondary); border-radius: var(--control-radius); padding: 2px; }
+.chart-switch button { border: 0; background: transparent; padding: 4px 10px; border-radius: 6px; color: var(--text-secondary); font: inherit; font-size: 12px; cursor: pointer; line-height: 1.35; }
+.chart-switch button.active { background: var(--selected); color: var(--primary); font-weight: 600; }
+.chart-switch button:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 @media (max-width: 900px) { .dashboard-charts { grid-template-columns: 1fr; } }
 </style>

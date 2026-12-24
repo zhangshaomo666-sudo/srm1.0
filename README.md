@@ -26,17 +26,15 @@ npm run build
 
 ## 独立 srm-skill（阶段 2）
 
-交付入口：[Skill 指令](skill/SKILL.md)、[命令参考](skill/references/cli.md)、[HTTP CLI](skill/srm_query.py)、[技能 ZIP](dist/srm-skill.zip)。ZIP 解压后得到 `srm-skill/` 文件夹，只含技能指令、参考文档和 CLI，不含数据库、`.env`、后端代码或第三方依赖。
+ZIP 解压后得到 `srm-skill/` 文件夹，包含技能指令、参考文档、CLI 和配置模板。[Skill 指令](skill/SKILL.md) · [命令参考](skill/references/cli.md) · [HTTP CLI](skill/srm_query.py) · [配置模板](skill/config.example.json) · [技能 ZIP](dist/srm-skill.zip)
 
-客户端只需 Python 3.11+。在任意目录运行脚本时使用其完整路径，配置当前身份和服务器地址；脚本不读取后端 `.env`，也不启动后端。以下是在本项目根目录、以已确认的演示业务员身份查询的示例：
+客户端只需 Python 3.11+。部署时将 `config.example.json` 复制为与 `srm_query.py` 同级的 `config.json`，填写服务地址与可选的已授权工号。随后可从任意目录用脚本完整路径运行。未设置身份时，以下命令以演示业务员 `EMP008` 查询。
 
 ```powershell
-$env:SRM_API_BASE = 'http://127.0.0.1:8001'
-$env:SRM_USER_ID = 'EMP008'
 python .\skill\srm_query.py check-inventory --sku SKU-A100 --only-qualified --all
 ```
 
-跨机器时，将 `SRM_API_BASE` 换成可访问的服务器地址。当前后端仍使用阶段 1 的演示身份模式，部署说明见下方身份章节。CLI 没有默认用户；`--user-id`、`--api-base` 可覆盖对应环境变量，并可写在子命令前或后。所有请求强制使用 `X-Client-Source: ai_skill`，查询结果沿用后端的角色权限与脱敏，不能通过 CLI 变更来源或提升身份。
+地址依次取 `--api-base`、`SRM_API_BASE`、`api_base_url`、`http://127.0.0.1:8001`。身份依次取 `--user-id`、`SRM_USER_ID`、`default_user_id`、`EMP008`。所有请求固定使用 `X-Client-Source: ai_skill`，查询结果按后端权限脱敏。CLI 输出的 `request_user_id` 用于标注实际使用的工号。部署配置 `skill/config.json` 已由 Git 忽略，ZIP 中只包含配置模板。
 
 七个子命令为 `search-suppliers`、`check-inventory`、`get-supplier-detail`、`get-supplier-alerts`、`get-supplier-summary`、`add-supplier-followup`、`update-supplier-stage`。使用 `python .\skill\srm_query.py --help` 或对应子命令的 `--help` 查看参数。CLI 不提供删除、冻结停用或任意端点调用，写入不会自动重试。
 
@@ -75,11 +73,11 @@ if (-not (Test-Path -LiteralPath backend/.env)) {
 ```dotenv
 SRM_HOST=127.0.0.1
 SRM_PORT=8001
-SRM_DATABASE_URL=sqlite:///./srm.db
+SRM_DATABASE_URL=sqlite:///./data/srm.db
 SRM_DEMO_AUTH_ENABLED=true
 ```
 
-相对 SQLite 路径固定以 `backend/` 为基准，默认数据库为 `backend/srm.db`；操作系统环境变量可覆盖 `.env`。`.env`、数据库、虚拟环境和缓存均被 Git 忽略。启动会建表，演示数据需显式运行种子命令；反复执行种子命令只补缺失记录，保留已有业务修改。
+相对 SQLite 路径以 `backend/` 为基准。默认数据库为 `backend/data/srm.db`，操作系统环境变量可覆盖 `.env`。`.env`、数据库、虚拟环境和缓存均由 Git 忽略。启动时建表，演示数据由种子命令写入。重复执行种子命令只补缺失记录，保留已有业务修改。
 
 ## 请求身份与演示账号
 
@@ -157,7 +155,7 @@ Invoke-RestMethod 'http://127.0.0.1:8001/api/suppliers/inventory?sku=SKU-A100&on
 
 ## 数据与测试
 
-种子数据包含 10 名员工、5 类共 40 家虚构供应商、120 条标准 SKU 目录和 160 条考察跟进，包含跨部门协作、支持指派、逾期跟进、资质到期边界、库存紧张和查重样本。联系方式使用脱敏或保留域名演示数据。
+种子数据包含 10 名员工、5 类共 150 家虚构供应商（每类 30 家）、450 条供货目录和 600 条考察跟进。初始化当天有 29 家资质预警、79 条低库存和 26 家逾期跟进。保留跨部门协作、支持指派、资质到期边界和查重样本，联系方式继续使用星号遮挡的号码和保留域名。
 
 ```powershell
 .\.venv\Scripts\python -m pytest -q

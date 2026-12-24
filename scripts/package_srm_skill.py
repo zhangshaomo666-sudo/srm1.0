@@ -12,7 +12,7 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILL_DIR = ROOT / "skill"
-REQUIRED_FILES = ("SKILL.md", "srm_query.py")
+REQUIRED_FILES = ("SKILL.md", "srm_query.py", "config.example.json")
 OPTIONAL_FILES = ("references/cli.md",)
 
 

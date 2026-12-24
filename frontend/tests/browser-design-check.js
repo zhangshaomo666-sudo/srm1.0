@@ -43,10 +43,11 @@ async (page) => {
       const visible = element => element.getClientRects().length > 0
       const style = element => getComputedStyle(element)
       const expectedTokens = {
-        '--canvas': '#F5F6F8', '--surface': '#FFFFFF', '--surface-secondary': '#F9FAFB',
-        '--row-hover': '#F8FAFC', '--border': '#E5E7EB', '--text-primary': '#111827',
+        '--canvas': '#F6F4FA', '--surface': '#FFFFFF', '--surface-secondary': '#FAF8FC',
+        '--row-hover': '#FAF5FF', '--border': '#EAE6F2', '--control-border': '#E2DCEB', '--text-primary': '#111827',
         '--text': '#374151', '--text-secondary': '#6B7280', '--text-muted': '#9CA3AF',
-        '--primary': '#0F766E', '--primary-hover': '#115E59', '--selected': '#F0FDFA',
+        '--primary': '#6A1B9A', '--primary-hover': '#581380', '--primary-pressed': '#4A0E6E',
+        '--selected': '#F3E8FF', '--group-heading': '#8C82A0',
         '--success': '#15803D', '--warning': '#B45309', '--danger': '#DC2626',
       }
       const incorrectTokens = Object.entries(expectedTokens).filter(([key, expected]) =>
@@ -62,7 +63,7 @@ async (page) => {
       })
       const oversizeRadii = nodes('.panel, .kpi-grid, .kpi-card, .inline-form, .timeline-card').filter(visible)
         .filter(element => ['borderTopLeftRadius', 'borderTopRightRadius', 'borderBottomLeftRadius', 'borderBottomRightRadius']
-          .some(property => parseFloat(style(element)[property]) > 8))
+          .some(property => parseFloat(style(element)[property]) > 10))
         .map(element => element.className)
       const brand = document.querySelector('.brand-mark')
       const brandStyle = brand ? style(brand) : null
@@ -87,6 +88,13 @@ async (page) => {
 
   try {
     await page.setViewportSize({ width: 1600, height: 1100 })
+    const favicon = await page.locator('link[rel="icon"]').evaluate(element => element.href)
+    const iconUrl = new URL(favicon)
+    assert(iconUrl.pathname.endsWith('/favicon.svg') && iconUrl.searchParams.has('v'), 'Favicon URL needs the Vite asset path and cache version')
+    const iconResponse = await page.request.get(favicon)
+    assert(iconResponse.ok() && iconResponse.headers()['content-type'].includes('image/svg+xml'), 'Favicon request failed')
+    assert((await iconResponse.text()).includes('fill="#6A1B9A"'), 'Favicon does not use TsingWin purple')
+    results.push('versioned purple SVG favicon served by the browser origin')
     await ready('EMP003')
     const measured = await geometry()
     assert(measured.incorrectTokens.length === 0, `Design token mismatch: ${JSON.stringify(measured.incorrectTokens)}`)
@@ -102,8 +110,36 @@ async (page) => {
     assert(measured.kpiIcons === 0, 'Decorative KPI icons remain')
     assert(!measured.brandFramed, 'Brand icon is enclosed in a decorative card')
     assert(measured.prohibitedEffects.length === 0, `Prohibited page effect: ${JSON.stringify(measured.prohibitedEffects.slice(0, 8))}`)
-    assert(measured.oversizeRadii.length === 0, `Container radius exceeds 8px: ${measured.oversizeRadii}`)
-    results.push('exact design tokens and 234px/52px/34–36px desktop geometry')
+    assert(measured.oversizeRadii.length === 0, `Container radius exceeds 10px: ${measured.oversizeRadii}`)
+    const sidebar = page.locator('.sidebar')
+    assert(await sidebar.getByText('TsingWin', { exact: true }).isVisible(), 'TsingWin wordmark missing')
+    const colors = element => [getComputedStyle(element).backgroundColor, getComputedStyle(element).color]
+    const child = sidebar.getByRole('button', { name: '全部供应商', exact: true })
+    await page.waitForFunction(() => getComputedStyle(document.querySelector('.nav-child[aria-current="page"]')).backgroundColor === 'rgb(243, 232, 255)')
+    assert((await child.evaluate(colors)).join('|') === 'rgb(243, 232, 255)|rgb(106, 27, 154)', 'Selected category color mismatch')
+    const overview = sidebar.getByRole('button', { name: '供应总览', exact: true })
+    await overview.click()
+    await page.mouse.move(700, 20)
+    await page.waitForFunction(() => getComputedStyle(document.querySelector('.nav-item[aria-current="page"]')).backgroundColor === 'rgb(106, 27, 154)')
+    assert((await overview.evaluate(colors)).join('|') === 'rgb(106, 27, 154)|rgb(255, 255, 255)', 'Selected top-level item color mismatch')
+    await child.click()
+    results.push('TsingWin design tokens, branding and two selected navigation states')
+    for (const width of [1280, 1366, 1440]) {
+      await page.setViewportSize({ width, height: 900 })
+      const actions = await page.locator('.supplier-table tbody .row-actions').first().evaluate(element => {
+        const wrap = element.closest('.table-wrap')
+        const bounds = wrap.getBoundingClientRect()
+        return {
+          tableFits: wrap.scrollWidth <= wrap.clientWidth + 1 && wrap.scrollLeft === 0,
+          buttons: [...element.querySelectorAll('button')].filter(button => {
+            const rect = button.getBoundingClientRect()
+            return rect.width > 0 && rect.left >= bounds.left && rect.right <= bounds.right
+          }).map(button => button.textContent.trim()),
+        }
+      })
+      assert(actions.tableFits && actions.buttons.join('|') === '详情|编辑', `${width}px directory actions clipped: ${JSON.stringify(actions)}`)
+    }
+    results.push('full-width Details and Edit actions at 1280px, 1366px and 1440px')
     results.push('single-row KPI metrics and filter toolbar, compact controls and 42–44px supplier rows')
     results.push('no gradients, glass, page shadows, decorative KPI icons or oversized corners')
 

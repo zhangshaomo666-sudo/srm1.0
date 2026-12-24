@@ -82,31 +82,40 @@ async (page) => {
     results.push('three navigation groups and collapsible supplier tree')
 
     await navButton('供应总览').click()
-    await page.getByRole('img', { name: '供应商按合作阶段分布漏斗图' }).waitFor()
+    const stageBars = page.getByRole('list', { name: '供应商按合作阶段分布' })
+    await stageBars.waitFor()
     assert(await page.locator('.supplier-table, .ledger-table').count() === 0, 'Overview should not contain directory or inventory tables')
     assert(await page.locator('.dashboard-charts').count() === 1, 'Overview charts missing')
+    await page.mouse.move(900, 22)
+    const backgrounds = await page.locator('.overview-metrics .kpi-card').evaluateAll(cards =>
+      cards.map(card => getComputedStyle(card).backgroundColor))
+    assert(backgrounds.length === 6 && backgrounds.every(color => color === 'rgb(255, 255, 255)'), 'Overview KPI cards should share the default white surface')
     await page.getByRole('button', { name: '查看合格准入', exact: true }).click()
     await checkDirectory(suppliers.filter(row => row.stage === '合格准入'), 'Overview admission KPI')
     assert(await page.locator('.dashboard-charts').count() === 0, 'Charts consume directory space')
     assert(await page.locator('.directory-metrics .kpi-card').count() === 4, 'Directory compact metrics missing')
     await navButton('供应总览').click()
-    const funnel = page.getByRole('img', { name: '供应商按合作阶段分布漏斗图', exact: true })
-    await page.waitForFunction(() => document.querySelector('.dashboard-charts[aria-busy="false"] canvas'))
-    // The chart uses seven equal-height bands, with a 10px inset and 5px gaps.
-    // Wait for its declared 380ms opening animation before using visible geometry.
-    await page.waitForTimeout(400)
-    const funnelBounds = await funnel.boundingBox()
     const stages = ['初次寻源', '资质初审', '打样评测', '商务议价', '合格准入', '观察整改', '冻结停用']
-    const stageIndex = stages.findIndex(stage => suppliers.some(row => row.stage === stage))
-    const bandHeight = (funnelBounds.height - 20 - 5 * (stages.length - 1)) / stages.length
-    await funnel.click({ position: { x: funnelBounds.width * 0.395, y: 10 + stageIndex * (bandHeight + 5) + bandHeight / 2 } })
+    const expectedStages = stages.map(stage => [stage, suppliers.filter(row => row.stage === stage).length, '家'].join(' '))
+    await stageBars.waitFor()
+    assert((await stageBars.getByRole('button').evaluateAll(rows => rows.map(row => row.getAttribute('aria-label')))).join('|') === expectedStages.join('|'), 'Stage bar order or counts differ from the authorized directory')
+    const stage = '冻结停用'
+    const frozen = stageBars.getByRole('button', { name: expectedStages.at(-1), exact: true })
+    const separated = await frozen.evaluate(row => {
+      const label = row.querySelector('.stage-name').getBoundingClientRect()
+      const bar = row.querySelector('.stage-bar').getBoundingClientRect()
+      const count = row.querySelector('.stage-count').getBoundingClientRect()
+      return label.right < bar.left && bar.right < count.left && count.right <= row.getBoundingClientRect().right
+    })
+    assert(separated, 'Frozen stage name, bar and count overlap or clip')
+    await frozen.click()
     await page.getByLabel('合作阶段', { exact: true }).waitFor()
-    assert(await page.getByLabel('合作阶段', { exact: true }).inputValue() === stages[stageIndex], 'Real funnel click did not select its stage')
-    await checkDirectory(suppliers.filter(row => row.stage === stages[stageIndex]), 'Funnel stage click')
-    assert(await navButton('全部供应商').getAttribute('aria-current') === 'page', 'Funnel stage should remain in the all-suppliers scope')
-    assert((await page.locator('.breadcrumbs').innerText()).includes('全部供应商'), 'Funnel stage did not preserve the directory breadcrumb')
+    assert(await page.getByLabel('合作阶段', { exact: true }).inputValue() === stage, 'Stage bar click did not select its stage')
+    await checkDirectory(suppliers.filter(row => row.stage === stage), 'Stage bar click')
+    assert(await navButton('全部供应商').getAttribute('aria-current') === 'page', 'Stage filter should remain in the all-suppliers scope')
+    assert((await page.locator('.breadcrumbs').innerText()).replace(/\s+/g, '') === '供应资源/供应商名录/全部供应商', 'Directory breadcrumb should use slash separators')
     results.push('separate overview/directory and KPI navigation')
-    results.push('real funnel canvas click selects its stage')
+    results.push('separated stage labels and counts, bar navigation, white KPI defaults and slash breadcrumbs')
 
     async function checkScopeContext(label, breadcrumb, badges) {
       assert(await navButton(label).getAttribute('aria-current') === 'page', `${label}: secondary filters displaced active navigation`)
@@ -197,6 +206,16 @@ async (page) => {
     results.push('42–44px ledger rows and right-aligned tabular numbers')
 
     await switchUser('EMP008')
+    const salesSuppliers = await readAll('/suppliers', 'EMP008')
+    assert(salesSuppliers.some(row => row.supplier_code === 'SUP-2026-0001' && row.supplier_name === '华东恒瑞原料有限公司'), 'Updated supplier name missing from sales directory')
+    await page.getByLabel('每页条数', { exact: true }).selectOption('50')
+    const pagedCodes = []
+    for (let start = 0; start < salesSuppliers.length; start += 50) {
+      if (start) await page.locator('.supplier-panel').getByRole('button', { name: '下一页', exact: true }).click()
+      pagedCodes.push(...await page.locator('.supplier-name-text small').allTextContents())
+    }
+    assert(pagedCodes.join('|') === salesSuppliers.map(row => row.supplier_code).join('|'), 'Directory pagination omitted, repeated or reordered authorized suppliers')
+    results.push('all authorized supplier pages without missing or duplicate records')
     const salesInventory = await readAll('/suppliers/inventory', 'EMP008')
     assert(salesInventory.every(row => !Object.hasOwn(row, 'unit_cost')), 'Sales HTTP response exposes cost')
     await navButton('供货与库存台账').click()
@@ -210,7 +229,16 @@ async (page) => {
     await checkInventoryCount(salesInventory.filter(row => [row.sku_code, row.item_name, row.spec, row.supplier_name, row.supplier_code].some(value => typeof value === 'string' && value.toLowerCase().includes('sku-a100'))), 'Sales SKU search')
     results.push('procurement/sales inventory scope and cost masking')
 
-    await button('收起侧边栏').click()
+    await page.setViewportSize({ width: 1280, height: 420 })
+    await page.locator('.main-nav').evaluate(nav => { nav.scrollTop = nav.scrollHeight })
+    const collapse = button('收起侧边栏')
+    const footerAtBottom = await collapse.evaluate(element => {
+      const rect = element.getBoundingClientRect()
+      return rect.top >= 0 && rect.bottom <= innerHeight && innerHeight - rect.bottom <= 12
+    })
+    assert(footerAtBottom, 'Collapse button must stay visible at the viewport bottom when sidebar navigation scrolls')
+    await collapse.click()
+    await page.setViewportSize({ width: 1600, height: 1100 })
     assert(await page.locator('.sidebar').evaluate(element => element.getBoundingClientRect().width) === 60, 'Collapsed sidebar must be 60px')
     assert((await navButton('低库存预警').getAttribute('title')).startsWith('低库存预警'), 'Collapsed warning tooltip missing')
     await navButton('供应商名录').click()
@@ -225,7 +253,7 @@ async (page) => {
     assert(await navButton('全部供应商').count() === 0 && await navButton('供货与库存台账').count() === 0, 'Administrator business navigation exposed')
     assert(await navButton('审计日志').count() === 1, 'Administrator audit navigation missing')
     results.push('60px collapse, tooltip, flyout, restore and audit-only administrator')
-    return { passed: results, scopedCounts: { suppliers: suppliers.length, procurementInventory: inventory.length, salesInventory: salesInventory.length, qualification: qualification.length, lowStock: tight.length } }
+    return { passed: results, scopedCounts: { procurementSuppliers: suppliers.length, salesSuppliers: salesSuppliers.length, procurementInventory: inventory.length, salesInventory: salesInventory.length, qualification: qualification.length, lowStock: tight.length } }
   } finally {
     await closeDrawers()
     if (originalSize) await page.setViewportSize(originalSize)

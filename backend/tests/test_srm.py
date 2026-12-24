@@ -4,6 +4,7 @@ Every test uses an isolated SQLite database, the real HTTP dependency chain,
 and the same seed command used by the standalone service.
 """
 
+from collections import Counter
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 import csv
@@ -95,10 +96,18 @@ def count(session, model):
 def test_seed_counts_roles_and_reentrant_preserve_edits(client):
     with client.app.state.session_factory() as session:
         assert count(session, User) == 10
-        assert count(session, Supplier) == 40
-        assert count(session, SupplierItem) >= 100
-        assert count(session, SupplierFollowup) >= 120
-        assert len(set(session.scalars(select(Supplier.supplier_type)))) == 5
+        assert count(session, Supplier) == 150
+        assert count(session, SupplierItem) == 450
+        assert count(session, SupplierFollowup) == 600
+        assert sorted(Counter(session.scalars(select(Supplier.supplier_type))).values()) == [30] * 5
+        assert sorted(Counter(session.scalars(select(Supplier.stage))).values()) == [21] * 4 + [22] * 3
+        assert sorted(Counter(session.scalars(select(Supplier.grade))).values()) == [37, 37, 38, 38]
+        suppliers = list(session.scalars(select(Supplier)))
+        assert len({row.supplier_name for row in suppliers}) == 150
+        assert all(re.search(r"^\d{3}\*{4}\d{4}; \S+@example\.invalid$", row.contact_info) for row in suppliers)
+        assert all(row.supplier_name.endswith(("有限公司", "有限责任公司"))
+                   and not re.search(r"示例|脱敏|测试|\d", row.supplier_name) for row in suppliers)
+        assert all(re.fullmatch(r"[\u4e00-\u9fff]{2,3}", row.contact_name) for row in suppliers)
         assert set(session.scalars(select(User.employee_code))) == {f"EMP{i:03d}" for i in range(1, 11)}
         assert {"SKU-A100", "SKU-B200"} <= set(session.scalars(select(SupplierItem.sku_code)))
         assert any(str(getattr(status, "value", status)) == "紧张预警"
@@ -127,7 +136,7 @@ def test_missing_source_is_rejected(client):
 
 
 def test_inactive_identity_and_numeric_identity(client):
-    assert get_ok(client, "/api/suppliers", user="2")["total"] == 40
+    assert get_ok(client, "/api/suppliers", user="2")["total"] == 150
     with client.app.state.session_factory() as session:
         session.get(User, 2).is_active = False
         session.commit()
@@ -154,7 +163,7 @@ def test_employee_directory_is_authenticated(client):
 
 @pytest.mark.parametrize("user", [1, 2, 8, 9])
 def test_global_directory_scopes(client, user):
-    assert get_ok(client, "/api/suppliers", user=user)["total"] == 40
+    assert get_ok(client, "/api/suppliers", user=user)["total"] == 150
 
 
 def test_manager_buyer_support_scopes_and_hidden_ids(client):
@@ -242,7 +251,7 @@ def test_sales_cannot_search_hidden_contact_or_read_free_text(client):
 def test_filters_pagination_and_inventory_search(client):
     page1 = get_ok(client, "/api/suppliers", page=1, page_size=7)
     page2 = get_ok(client, "/api/suppliers", page=2, page_size=7)
-    assert page1["total"] == page2["total"] == 40
+    assert page1["total"] == page2["total"] == 150
     assert len(page1["items"]) == len(page2["items"]) == 7
     assert not ({r["id"] for r in page1["items"]} & {r["id"] for r in page2["items"]})
     row = get_ok(client, "/api/suppliers/1")
@@ -287,9 +296,16 @@ def test_inventory_lead_time_fallback_and_explicit_override(client):
 
 def test_dashboard_is_authorized_and_department_scoped(client):
     all_summary = get_ok(client, "/api/suppliers/summary")
-    assert all_summary["total"] == 40
+    assert all_summary["total"] == 150
     assert all_summary["qualified_count"] > 0
     assert all_summary["tight_inventory_count"] > 0
+    alerts = get_ok(client, "/api/suppliers/alerts")
+    assert len(alerts["qualification_expired"]) == all_summary["qualification_expired_count"] == 7
+    assert len(alerts["qualification_expiring"]) == all_summary["qualification_expiring_count"] == 22
+    assert len(alerts["tight_inventory"]) == all_summary["tight_inventory_count"] == 79
+    assert len(alerts["overdue"]) == 26
+    assert 1 in {row["id"] for row in alerts["overdue"]}
+    assert any(row["supplier_id"] == 1 and row["sku_code"] == "SKU-A100" for row in alerts["tight_inventory"])
     assert Decimal(str(all_summary["estimated_annual_amount"])) > 0
     assert len(all_summary["by_type"]) == 5
     manager_summary = get_ok(client, "/api/suppliers/summary", user=3)
@@ -558,7 +574,7 @@ def test_csv_bom_formula_injection_and_scope(client):
     assert response.content.startswith(b"\xef\xbb\xbf")
     assert "text/csv" in response.headers["content-type"]
     rows = list(csv.DictReader(io.StringIO(response.content.decode("utf-8-sig"))))
-    assert len(rows) == 40
+    assert len(rows) == 150
     for row in rows:
         for cell in row.values():
             if cell:

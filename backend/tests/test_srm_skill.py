@@ -112,6 +112,7 @@ def test_inventory_cli_real_http_roles(live_srm, user, can_see_cost):
     data = success(run_cli(["check-inventory", "--sku", "SKU-A100", "--only-qualified",
                             "--page-size", "100"], url=live_srm["url"], user=user, cwd=live_srm["cwd"]))
     assert data["items"]
+    assert data["request_user_id"] == user
     for row in data["items"]:
         assert row["sku_code"] == "SKU-A100"
         assert row["stage"] == "合格准入"
@@ -127,21 +128,21 @@ def test_inventory_cli_real_http_roles(live_srm, user, can_see_cost):
 def test_inventory_keyword_and_pagination(live_srm):
     data = success(run_cli(["check-inventory", "--keyword", "标准组件", "--page-size", "2", "--all"],
                            url=live_srm["url"], user="EMP008"))
-    assert len(data["items"]) == data["total"] == 40
+    assert len(data["items"]) == data["total"] == 150
     assert all("标准组件" in row["item_name"] for row in data["items"])
-    assert len({r["id"] for r in data["items"]}) == 40
-    assert len(live_srm["requests"]) == 20
+    assert len({r["id"] for r in data["items"]}) == 150
+    assert [row["query"]["page"] for row in live_srm["requests"]] == [str(page) for page in range(1, 76)]
     assert_masked(data)
 
 
 def test_search_filters_are_encoded_and_sent_without_widening_scope(live_srm):
-    data = success(run_cli(["search-suppliers", "--keyword", "华东示例", "--type", "原材料",
+    data = success(run_cli(["search-suppliers", "--keyword", "华东恒瑞", "--type", "原材料",
                             "--stage", "合格准入", "--grade", "A级核心", "--page-size", "1"],
                            url=live_srm["url"], user="EMP004"))
     assert data["items"][0]["supplier_code"] == "SUP-2026-0001"
     query = live_srm["requests"][-1]["query"]
     assert query["supplier_type"] == "原材料"
-    assert query["keyword"] == "华东示例"
+    assert query["keyword"] == "华东恒瑞"
     assert query["stage"] == "合格准入"
     assert query["grade"] == "A级核心"
 
@@ -155,7 +156,7 @@ def test_search_all_respects_ai_buyer_scope(live_srm):
 
 
 @pytest.mark.parametrize("selector", [["--code", "SUP-2026-0040"],
-                                      ["--name", "示例服务外包供应商40有限公司（脱敏）"]])
+                                      ["--name", "宁浦启言运营服务有限公司"]])
 def test_detail_uses_exact_identity_and_preserves_redaction(live_srm, selector):
     data = success(run_cli(["get-supplier-detail", *selector], url=live_srm["url"], user="EMP008"))
     assert data["supplier_code"] == "SUP-2026-0040"
@@ -249,6 +250,7 @@ def test_global_option_precedence_before_and_after_subcommand(live_srm):
                            url="http://127.0.0.1:1", user="EMP999"))
     assert data["items"]
     assert_masked(data)
+    assert data["request_user_id"] == "EMP008"
     assert live_srm["requests"][-1]["headers"]["x-user-id"] == "EMP008"
 
 
@@ -264,11 +266,61 @@ def test_invalid_arguments_stop_without_request(live_srm, args):
     assert not live_srm["requests"]
 
 
-def test_identity_is_required_and_unknown_identity_stays_unauthorized(live_srm):
-    result = run_cli(["search-suppliers"], url=live_srm["url"], user=None)
-    assert failure(result)["code"] == "configuration_error"
+def test_missing_identity_defaults_to_sales_and_never_retries_denied_requests(live_srm, tmp_path):
+    script = tmp_path / CLI.name
+    script.write_bytes(CLI.read_bytes())
+    data = success(run_cli(["search-suppliers"], url=live_srm["url"], user=None, script=script))
+    assert data["request_user_id"] == "EMP008"
+    assert data["items"]
+    assert_masked(data)
+    for user, status, resolved in [(None, 403, "EMP008"), ("EMP999", 401, "EMP999")]:
+        process = run_cli(["get-supplier-summary"], url=live_srm["url"], user=user, script=script)
+        failure(process, status=status)
+        assert json.loads(process.stderr)["request_user_id"] == resolved
+    assert [row["headers"]["x-user-id"] for row in live_srm["requests"]] == ["EMP008", "EMP008", "EMP999"]
+    assert all(row["headers"]["x-client-source"] == "ai_skill" for row in live_srm["requests"])
+
+
+def test_local_config_is_script_relative_and_explicit_settings_win(live_srm, tmp_path):
+    package = tmp_path / "skill"
+    package.mkdir()
+    script = package / CLI.name
+    script.write_bytes(CLI.read_bytes())
+    # A config in the launch directory must not be used.
+    (tmp_path / "config.json").write_text('{"api_base_url": "http://127.0.0.1:1"}', encoding="utf-8")
+    config = package / "config.json"
+    config.write_text(json.dumps({"api_base_url": live_srm["url"], "default_user_id": "EMP003"}), encoding="utf-8-sig")
+    command = ["check-inventory", "--sku", "SKU-A100", "--only-qualified"]
+    data = success(run_cli(command, user=None, script=script, cwd=tmp_path))
+    assert data["request_user_id"] == "EMP003"
+    assert data["items"] and all("unit_cost" in row for row in data["items"])
+    data = success(run_cli(command, user="EMP008", script=script, cwd=tmp_path))
+    assert data["request_user_id"] == "EMP008"
+    assert_masked(data)
+
+    config.write_text('{"api_base_url": "http://127.0.0.1:1", "default_user_id": "EMP003"}', encoding="utf-8")
+    data = success(run_cli(command, url=live_srm["url"], user=None, script=script, cwd=tmp_path))
+    assert data["request_user_id"] == "EMP003"
+    assert data["items"] and all("unit_cost" in row for row in data["items"])
+    data = success(run_cli(command, url=live_srm["url"], user="EMP008", script=script, cwd=tmp_path))
+    assert data["request_user_id"] == "EMP008"
+    assert_masked(data)
+    data = success(run_cli([*command, "--user-id", "EMP008"], url=live_srm["url"], user="EMP003", script=script, cwd=tmp_path))
+    assert data["request_user_id"] == "EMP008"
+    assert_masked(data)
+    assert [row["headers"]["x-user-id"] for row in live_srm["requests"]] == [
+        "EMP003", "EMP008", "EMP003", "EMP008", "EMP008",
+    ]
+
+
+@pytest.mark.parametrize("config", ["{", "[]", '{"default_user_id": 3}', '{"default_user_id": ""}'])
+def test_invalid_local_config_fails_without_request(live_srm, tmp_path, config):
+    script = tmp_path / CLI.name
+    script.write_bytes(CLI.read_bytes())
+    (tmp_path / "config.json").write_text(config, encoding="utf-8")
+    process = run_cli(["search-suppliers"], url=live_srm["url"], user=None, script=script)
+    assert failure(process)["code"] == "configuration_error"
     assert not live_srm["requests"]
-    failure(run_cli(["search-suppliers"], url=live_srm["url"], user="EMP999"), status=401)
 
 
 @contextmanager
@@ -374,29 +426,39 @@ def test_all_pages_reject_changed_total_instead_of_claiming_complete():
         assert len(requests) == 2
 
 
-def test_package_is_reproducible_safe_and_runs_without_backend(live_srm, tmp_path):
-    from scripts.package_srm_skill import build_package
+def test_package_is_reproducible_safe_and_runs_without_backend(live_srm, tmp_path, monkeypatch):
+    from scripts import package_srm_skill
 
-    archive = build_package(tmp_path / "dist-one")
-    other = build_package(tmp_path / "dist-two")
+    sources = tmp_path / "source"
+    for name in (*package_srm_skill.REQUIRED_FILES, *package_srm_skill.OPTIONAL_FILES):
+        target = sources / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes((CLI.parent / name).read_bytes())
+    (sources / "config.json").write_text('{"default_user_id": "EMP003"}', encoding="utf-8")
+    monkeypatch.setattr(package_srm_skill, "SKILL_DIR", sources)
+    archive = package_srm_skill.build_package(tmp_path / "dist-one")
+    other = package_srm_skill.build_package(tmp_path / "dist-two")
     assert archive.read_bytes() == other.read_bytes()
     extracted = tmp_path / "isolated-host"
     with ZipFile(archive) as bundle:
         assert bundle.testzip() is None
-        names = bundle.namelist()
-        assert {"srm-skill/SKILL.md", "srm-skill/srm_query.py"} <= set(names)
-        assert all(name in {"srm-skill/SKILL.md", "srm-skill/srm_query.py", "srm-skill/references/cli.md"}
-                   for name in names)
+        assert set(bundle.namelist()) == {"srm-skill/SKILL.md", "srm-skill/srm_query.py",
+                                        "srm-skill/references/cli.md", "srm-skill/config.example.json"}
         bundle.extractall(extracted)
     script = extracted / "srm-skill" / "srm_query.py"
     assert not list(extracted.rglob("*.db"))
     assert not list(extracted.rglob(".env"))
     assert not (extracted / "backend").exists()
     assert run_cli(["--help"], script=script, cwd=extracted, python_args=("-I", "-S")).returncode == 0
+    config = json.loads(script.with_name("config.example.json").read_bytes())
+    assert config == {"api_base_url": "http://127.0.0.1:8001", "default_user_id": None}
+    config["api_base_url"] = live_srm["url"]
+    script.with_name("config.json").write_text(json.dumps(config), encoding="utf-8")
     data = success(run_cli(["check-inventory", "--sku", "SKU-A100", "--only-qualified"],
-                           url=live_srm["url"], user="EMP008", cwd=extracted, script=script,
+                           user=None, cwd=extracted, script=script,
                            python_args=("-I", "-S")))
     assert data["items"]
+    assert data["request_user_id"] == "EMP008"
     assert_masked(data)
 
 

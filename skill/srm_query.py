@@ -13,6 +13,7 @@ from http.client import HTTPException
 import json
 import math
 import os
+from pathlib import Path
 import socket
 import sys
 from typing import Any
@@ -22,6 +23,8 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 DEFAULT_API_BASE = "http://127.0.0.1:8001"
+DEFAULT_DEMO_USER_ID = "EMP008"
+MAX_CONFIG_BYTES = 64 * 1024
 MAX_ID = 9223372036854775807
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 MAX_ALL_PAGES = 10000
@@ -45,11 +48,14 @@ def write_json(value: Any, stream) -> None:
     print(json.dumps(value, ensure_ascii=False, allow_nan=False), file=stream)
 
 
-def error_json(error: CliError) -> dict:
+def error_json(error: CliError, request_user_id: str | None = None) -> dict:
     detail = {"code": error.code, "message": error.message}
     if error.status is not None:
         detail["status"] = error.status
-    return {"error": detail}
+    result = {"error": detail}
+    if request_user_id is not None:
+        result["request_user_id"] = request_user_id
+    return result
 
 
 class Parser(argparse.ArgumentParser):
@@ -104,9 +110,9 @@ def parse_datetime(value: str) -> str:
         raise argparse.ArgumentTypeError("时间必须为 ISO 8601 日期时间") from exc
 
 
-def validate_identity(value: str | None) -> str:
-    if not value:
-        raise CliError("configuration_error", "请用 --user-id 或 SRM_USER_ID 指定当前员工身份")
+def validate_identity(value: str) -> str:
+    if not isinstance(value, str):
+        raise CliError("configuration_error", "员工身份必须为字符串工号或本地数字 ID")
     identity = value.strip()
     if not identity or len(identity) > 30 or any(ord(c) < 33 or ord(c) > 126 for c in identity):
         raise CliError("configuration_error", "员工身份必须为不含空白的 ASCII 工号或本地数字 ID")
@@ -116,6 +122,8 @@ def validate_identity(value: str | None) -> str:
 
 
 def validate_api_base(value: str) -> str:
+    if not isinstance(value, str):
+        raise CliError("configuration_error", "SRM API 地址必须为字符串")
     if any(ord(char) < 32 or ord(char) == 127 for char in value):
         raise CliError("configuration_error", "SRM API 地址不可包含控制字符")
     value = value.strip()
@@ -142,6 +150,23 @@ class NoRedirects(HTTPRedirectHandler):
 
 def reject_json_constant(_value: str):
     raise ValueError("non-finite JSON number")
+
+
+def load_local_config() -> dict:
+    config_path = Path(__file__).resolve().with_name("config.json")
+    try:
+        with config_path.open("rb") as config_file:
+            raw = config_file.read(MAX_CONFIG_BYTES + 1)
+        if len(raw) > MAX_CONFIG_BYTES:
+            raise ValueError("configuration too large")
+        config = json.loads(raw.decode("utf-8-sig"), parse_constant=reject_json_constant)
+        if not isinstance(config, dict):
+            raise ValueError("configuration must be an object")
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, RecursionError) as exc:
+        raise CliError("configuration_error", "脚本同级的 config.json 必须是可读取的 UTF-8 JSON 对象，大小不超过 64 KiB") from exc
+    return config
 
 
 class SrmClient:
@@ -314,9 +339,9 @@ def execute(client: SrmClient, args):
 def build_parser() -> Parser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--api-base", default=argparse.SUPPRESS,
-                        help="SRM 服务根地址；默认读取 SRM_API_BASE 或本机 8001")
+                        help="SRM 服务根地址；依次读取 SRM_API_BASE、config.json 或本机 8001")
     common.add_argument("--user-id", default=argparse.SUPPRESS,
-                        help="当前员工工号/本地 ID；默认读取 SRM_USER_ID，无内置身份")
+                        help="已确认的员工工号/本地 ID；依次读取 SRM_USER_ID、config.json 或演示业务员 EMP008")
     common.add_argument("--timeout", type=parse_timeout, default=argparse.SUPPRESS,
                         help="HTTP 超时秒数，默认 15，最大 120")
     parser = Parser(description="独立 SRM HTTP CLI，所有请求固定使用 ai_skill 来源", parents=[common])
@@ -383,16 +408,28 @@ def main(argv: list[str] | None = None) -> int:
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="strict")
     args = build_parser().parse_args(argv)
+    client = None
     try:
         if getattr(args, "all", False) and args.page != 1:
             raise CliError("invalid_arguments", "--all 必须从第 1 页开始")
-        client = SrmClient(getattr(args, "api_base", os.environ.get("SRM_API_BASE", DEFAULT_API_BASE)),
-                           getattr(args, "user_id", os.environ.get("SRM_USER_ID")),
-                           getattr(args, "timeout", 15.0))
-        write_json(execute(client, args), sys.stdout)
+        api_base = getattr(args, "api_base", os.environ.get("SRM_API_BASE"))
+        user_id = getattr(args, "user_id", os.environ.get("SRM_USER_ID"))
+        if api_base is None or user_id is None:
+            config = load_local_config()
+            if api_base is None:
+                api_base = config.get("api_base_url", DEFAULT_API_BASE)
+            if user_id is None:
+                user_id = config.get("default_user_id")
+                if user_id is None:
+                    user_id = DEFAULT_DEMO_USER_ID
+        client = SrmClient(api_base, user_id, getattr(args, "timeout", 15.0))
+        result = execute(client, args)
+        if isinstance(result, list):
+            result = {"items": result}
+        write_json({**result, "request_user_id": client.user_id}, sys.stdout)
         return 0
     except CliError as exc:
-        write_json(error_json(exc), sys.stderr)
+        write_json(error_json(exc, client.user_id if client is not None else None), sys.stderr)
         return 2 if exc.code == "invalid_arguments" else 1
     except BrokenPipeError:
         return 1

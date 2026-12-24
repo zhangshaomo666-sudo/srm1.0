@@ -18,7 +18,7 @@ class Settings(BaseSettings):
     host: str = "127.0.0.1"
     # Required configuration: there is deliberately no Python port fallback.
     port: int = Field(gt=0, le=65535)
-    database_url: str = "sqlite:///./srm.db"
+    database_url: str = "sqlite:///./data/srm.db"
     demo_auth_enabled: bool = True
 
     @field_validator("database_url")
