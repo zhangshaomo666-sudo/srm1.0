@@ -2,15 +2,13 @@
 async (page) => {
   page.setDefaultTimeout(10000)
   const assert = (value, message) => { if (!value) throw new Error(message) }
-  const nav = name => page.locator('.sidebar').getByRole('button', { name, exact: true })
   const account = page.getByLabel('账号菜单')
   if (await account.inputValue() !== 'EMP003') {
     const ready = page.waitForResponse(response => response.url().includes('/api/users') && response.request().headers()['x-user-id'] === 'EMP003')
     await account.selectOption('EMP003'); await ready
   }
   if (await page.getByRole('dialog').count()) await page.getByRole('button', { name: '关闭窗口', exact: true }).last().click()
-  if (await nav('展开侧边栏').count()) await nav('展开侧边栏').click()
-  if (await nav('供应商名录').getAttribute('aria-expanded') === 'false') await nav('供应商名录').click()
+  await page.getByRole('button', { name: '供应商名录', exact: true }).click()
   async function readSuppliers(filters = {}) {
     const rows = []
     for (let number = 1; ; number++) {
@@ -42,11 +40,13 @@ async (page) => {
     { key: 'overdue-stage', label: '逾期跟进', secondary: { stage: overdueSample.stage }, branches: [{ overdue: 'true' }] },
   ]) {
     const { label, secondary, branches } = scenario
-    await nav(label).click()
+    await page.locator('.directory-filters').getByRole('button', { name: '重置', exact: true }).click()
+    if (label === '原材料') await page.getByLabel('供应类别', { exact: true }).selectOption(label)
+    if (label === '资质预警') await page.getByLabel('资质状态', { exact: true }).selectOption('alert')
+    if (label === '逾期跟进') await page.getByLabel('逾期跟进', { exact: true }).check()
     await page.waitForFunction(() => document.querySelector('.supplier-panel .table-wrap[aria-busy="false"]'))
     if (secondary.stage) await page.getByLabel('合作阶段', { exact: true }).selectOption(secondary.stage)
     if (secondary.grade) await page.getByLabel('供应商等级', { exact: true }).selectOption(secondary.grade)
-    assert(await nav(label).getAttribute('aria-current') === 'page', `${label}: export secondary filter displaced scope`)
     const expected = new Map()
     for (const filter of branches) {
       for (const row of await readSuppliers({ ...filter, ...secondary })) expected.set(row.supplier_code, row)

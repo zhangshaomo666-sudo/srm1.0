@@ -15,7 +15,7 @@ import sys
 
 
 CLI = Path(__file__).resolve().parents[1] / "skill" / "srm_query.py"
-FORBIDDEN = {"unit_cost", "payment_terms", "estimated_annual_amount", "contact_info", "remark"}
+FORBIDDEN = {"unit_cost", "payment_terms", "estimated_annual_amount", "contact_info", "remark", "support_detail"}
 
 
 def assert_redacted(data):
@@ -30,9 +30,12 @@ def assert_redacted(data):
             assert_redacted(value)
 
 
-def query_inventory(api_base: str, user_id: str, sku: str, cli: Path) -> dict:
+def query_inventory(api_base: str, user_id: str, sku: str, cli: Path, switch_token=None) -> dict:
     environment = os.environ.copy()
     environment["PYTHONIOENCODING"] = "utf-8"
+    environment.pop("SRM_SWITCH_TOKEN", None)
+    if switch_token:
+        environment["SRM_SWITCH_TOKEN"] = switch_token
     process = subprocess.run(
         [sys.executable, str(cli), "--api-base", api_base, "--user-id", user_id,
          "check-inventory", "--sku", sku, "--only-qualified", "--all"],
@@ -47,17 +50,19 @@ def query_inventory(api_base: str, user_id: str, sku: str, cli: Path) -> dict:
     return payload
 
 
-def verify(api_base: str, manager_user: str, sales_user: str, sku: str, cli: Path) -> dict:
-    manager = query_inventory(api_base, manager_user, sku, cli)
+def verify(api_base: str, manager_user: str, sales_user: str, sku: str, cli: Path, manager_token=None) -> dict:
+    manager = query_inventory(api_base, manager_user, sku, cli, manager_token)
     sales = query_inventory(api_base, sales_user, sku, cli)
     if not manager["items"] or not sales["items"]:
         raise ValueError("Acceptance check requires seeded, qualified inventory for both identities")
     if not all("unit_cost" in row for row in manager["items"]):
         raise ValueError("Procurement manager should receive unit_cost for visible inventory")
     assert_redacted(sales)
-    required = {"supplier_name", "stage", "available_stock", "moq", "lead_time_days"}
-    if not all(required <= row.keys() for row in sales["items"]):
-        raise ValueError("Sales inventory is missing public stock or delivery fields")
+    required = {"supplier_name", "supplier_type", "stage", "available_stock", "moq"}
+    for row in sales["items"]:
+        timing = "completion_time_metric" if row.get("supplier_type") == "服务外包" else "lead_time_days"
+        if not (required | {timing}) <= row.keys():
+            raise ValueError("Sales inventory is missing public stock or timing fields")
     if not all(row.get("sku_code") == sku and row.get("stage") == "合格准入"
                for payload in (manager, sales) for row in payload["items"]):
         raise ValueError("SKU or qualification filter was not honored")
@@ -66,7 +71,8 @@ def verify(api_base: str, manager_user: str, sales_user: str, sku: str, cli: Pat
         if row["id"] not in sales_by_id:
             raise ValueError("Sales public directory should include the manager's inventory")
         other = sales_by_id[row["id"]]
-        if any(row[field] != other[field] for field in required):
+        timing = "completion_time_metric" if row["supplier_type"] == "服务外包" else "lead_time_days"
+        if any(row[field] != other[field] for field in required | {timing}):
             raise ValueError("Stock/delivery fields differ between identities; rerun on a stable snapshot")
     return {
         "status": "passed", "sku": sku,
@@ -81,12 +87,13 @@ def main() -> int:
     parser.add_argument("--api-base", default=os.environ.get("SRM_API_BASE", "http://127.0.0.1:8001"))
     # These identities are explicit fixtures of this test, never CLI defaults.
     parser.add_argument("--manager-user", default="EMP003")
+    parser.add_argument("--manager-switch-token", default=os.environ.get("SRM_SWITCH_TOKEN"))
     parser.add_argument("--sales-user", default="EMP008")
     parser.add_argument("--sku", default="SKU-A100")
     parser.add_argument("--cli", type=Path, default=CLI, help="Optionally test an extracted skill script")
     args = parser.parse_args()
     try:
-        result = verify(args.api_base, args.manager_user, args.sales_user, args.sku, args.cli.resolve())
+        result = verify(args.api_base, args.manager_user, args.sales_user, args.sku, args.cli.resolve(), args.manager_switch_token)
     except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
         print(json.dumps({"status": "failed", "message": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 1

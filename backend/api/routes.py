@@ -1,14 +1,21 @@
+from datetime import datetime, time, timedelta
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, Path, Query, Response
-from sqlalchemy import func, select
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse
+from sqlalchemy import func, or_, select
+from starlette.datastructures import UploadFile
+from starlette.formparsers import MultiPartException, MultiPartParser
 
 from backend.api.dependencies import ActorDep, SessionDep
-from backend.core.rbac import EDITORS, LEADERS, MANAGERS, require_role
+from backend.core.rbac import EDITORS, LEADERS, MANAGERS, require_edit, require_role
 from backend.models import AuditLog, Grade, Role, Stage, SupplierType, User
+from backend.models.entities import utc_now
 from backend.schemas import AssignmentChange, FollowupCreate, ItemCreate, ItemUpdate, StageChange, SupplierCreate, SupplierUpdate
 from backend.services import suppliers as service
-from backend.services.exports import export_csv
+from backend.services import attachments
+from backend.services.exports import export_csv, export_inventory_csv
 from backend.services.serialization import columns, supplier_data
 
 router = APIRouter(prefix="/api")
@@ -24,6 +31,8 @@ def supplier_filters(
     grade: Grade | None = None, owner_id: EntityId | None = None,
     need_support: bool | None = None, overdue: bool | None = None,
     qualification_status: Literal["expired", "expiring", "valid", "missing"] | None = None,
+    sub_category: Annotated[str | None, Query(min_length=1, max_length=100)] = None,
+    low_stock: bool | None = None,
 ):
     return locals()
 
@@ -59,7 +68,15 @@ FollowupDep = Annotated[object, Depends(followup_actor)]
 
 @router.get("/users")
 def users(session: SessionDep, actor: ActorDep):
-    return [columns(user) for user in session.scalars(select(User).where(User.is_active.is_(True)).order_by(User.id))]
+    current = actor.user
+    statement = select(User).where(User.is_active.is_(True))
+    if current.role == Role.DEPARTMENT_MANAGER:
+        statement = statement.where(or_(User.department_id == current.department_id, User.role == Role.PRESALES_SUPPORT))
+    elif current.role == Role.BUYER:
+        statement = statement.where(or_(User.id == current.id, User.role == Role.PRESALES_SUPPORT))
+    elif current.role not in LEADERS:
+        statement = statement.where(User.id == current.id)
+    return [columns(user) for user in session.scalars(statement.order_by(User.id))]
 
 
 @router.get("/suppliers")
@@ -71,8 +88,16 @@ def suppliers(session: SessionDep, actor: ActorDep, filters: Filters, page: Page
 def inventory(session: SessionDep, actor: ActorDep,
               sku: Annotated[str | None, Query(min_length=1, max_length=80)] = None,
               keyword: Annotated[str | None, Query(min_length=1, max_length=200)] = None,
-              only_qualified: bool = False, page: Page = 1, page_size: PageSize = 20):
-    return service.inventory(session, actor, sku, keyword, only_qualified, page, page_size)
+              only_qualified: bool = False, page: Page = 1, page_size: PageSize = 20, low_stock: bool = False):
+    return service.inventory(session, actor, sku, keyword, only_qualified, page, page_size, low_stock)
+
+
+@router.get("/suppliers/inventory/export")
+def inventory_export(session: SessionDep, actor: ActorDep,
+                     keyword: Annotated[str | None, Query(min_length=1, max_length=200)] = None,
+                     low_stock: bool = False):
+    return Response(export_inventory_csv(session, actor, keyword, low_stock), media_type="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": 'attachment; filename="supplier-inventory.csv"'})
 
 
 @router.get("/suppliers/summary")
@@ -139,12 +164,83 @@ def update_item(supplier_id: PathId, item_id: PathId, payload: ItemUpdate, sessi
     return service.update_item(session, actor, supplier_id, item_id, payload)
 
 
+@router.get("/suppliers/{supplier_id}/attachments")
+def supplier_attachments(supplier_id: PathId, session: SessionDep, actor: ActorDep):
+    attachments.readable_supplier(session, actor, supplier_id)
+    return {"items": attachments.list_attachments(session, supplier_id)}
+
+
+@router.post("/suppliers/{supplier_id}/attachments", status_code=201, openapi_extra={
+    "requestBody": {"required": True, "content": {"multipart/form-data": {"schema": {
+        "type": "object", "required": ["file"],
+        "properties": {"file": {"type": "string", "format": "binary"},
+                       "category": {"type": "string", "enum": sorted(attachments.CATEGORIES)}},
+    }}}},
+})
+async def upload_attachment(supplier_id: PathId, request: Request, session: SessionDep, actor: EditorDep):
+    supplier = await run_in_threadpool(attachments.readable_supplier, session, actor, supplier_id)
+    require_edit(actor, supplier)
+    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "multipart/form-data":
+        raise HTTPException(415, "附件上传须使用 multipart/form-data")
+
+    async def bounded_stream():
+        total = 0
+        async for chunk in request.stream():
+            total += len(chunk)
+            if total > attachments.MAX_REQUEST_BYTES:
+                raise HTTPException(413, "单个附件不得超过 10 MB")
+            yield chunk
+
+    try:
+        form = await MultiPartParser(request.headers, bounded_stream(), max_files=1, max_fields=1, max_part_size=1024).parse()
+    except MultiPartException as exc:
+        raise HTTPException(422, "请上传一个附件及其分类") from exc
+    try:
+        file = form.get("file")
+        if not isinstance(file, UploadFile) or set(form) - {"file", "category"}:
+            raise HTTPException(422, "请上传一个附件及其分类")
+        return await run_in_threadpool(
+            attachments.save_attachment, session, actor, supplier, request.app.state.settings.uploads_dir,
+            file, form.get("category", "其他"),
+        )
+    finally:
+        await form.close()
+
+
+@router.get("/suppliers/{supplier_id}/attachments/{attachment_id}/download")
+def download_attachment(supplier_id: PathId, attachment_id: PathId, request: Request, session: SessionDep, actor: ActorDep):
+    attachments.readable_supplier(session, actor, supplier_id)
+    row, path = attachments.get_attachment(session, supplier_id, attachment_id, request.app.state.settings.uploads_dir)
+    return FileResponse(path, filename=row.original_filename, media_type=row.content_type,
+                        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+
+
 @router.get("/audit-logs")
-def audit_logs(session: SessionDep, actor: ActorDep, page: Page = 1, page_size: PageSize = 20):
-    require_role(actor, LEADERS | {Role.DEPARTMENT_MANAGER, Role.SYSTEM_ADMIN})
+def audit_logs(
+    session: SessionDep, actor: ActorDep, page: Page = 1, page_size: PageSize = 20,
+    days: Annotated[int | None, Query(ge=1, le=3650)] = None,
+    action: Annotated[str | None, Query(min_length=1, max_length=60)] = None,
+):
+    audit_roles = {Role.COMPANY_LEADER, Role.DEPARTMENT_MANAGER, Role.SYSTEM_ADMIN}
+    if actor.client_source == "ai_skill":
+        require_role(actor, audit_roles)
+        if actor.switch_token_id is None:
+            raise HTTPException(403, "查询审计日志需要有效的 SRM 短时切换令牌")
+    else:
+        require_role(actor, audit_roles | LEADERS)
     stmt = select(AuditLog)
     if actor.user.role == Role.DEPARTMENT_MANAGER:
-        stmt = stmt.where(AuditLog.department_id == actor.user.department_id)
+        departments = [actor.user.department_id]
+        if actor.user.department_id == "procurement":
+            # Retain the historical department snapshot when the demo teams merge.
+            departments.append("procurement_other")
+        stmt = stmt.where(AuditLog.department_id.in_(departments))
+    if days is not None:
+        today = datetime.combine(utc_now().date(), time.min)
+        stmt = stmt.where(AuditLog.created_at >= today - timedelta(days=days - 1),
+                          AuditLog.created_at < today + timedelta(days=1))
+    if action is not None:
+        stmt = stmt.where(AuditLog.action == action)
     total = session.scalar(select(func.count()).select_from(stmt.subquery()))
     rows = session.scalars(stmt.order_by(AuditLog.id.desc()).offset((page - 1) * page_size).limit(page_size))
     return {"items": [columns(row) for row in rows], "total": total, "page": page, "page_size": page_size}

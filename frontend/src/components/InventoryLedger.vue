@@ -1,20 +1,26 @@
 <script setup>
 import { computed, ref, watch } from 'vue'
 import Icon from './Icon.vue'
-import { formatMoney, formatNumber } from '../lib/domain.js'
+import { canSummary, formatMoney, formatNumber } from '../lib/domain.js'
+import { saveDownload } from '../lib/attachments.js'
+import { catalogLabels } from '../lib/catalogLabels.js'
 
 const props = defineProps({
   items: { type: Array, default: () => [] },
   loading: Boolean,
   error: { type: String, default: '' },
   user: { type: Object, default: null },
+  api: Object,
   lowStock: Boolean,
   keyword: { type: String, default: '' },
 })
-const emit = defineEmits(['update:keyword', 'open-supplier', 'retry'])
+const emit = defineEmits(['update:keyword', 'update:lowStock', 'open-supplier', 'retry'])
 const page = ref(1)
 const pageSize = ref(20)
 const query = computed({ get: () => props.keyword, set: value => emit('update:keyword', value) })
+const onlyLowStock = computed({ get: () => props.lowStock, set: value => emit('update:lowStock', value) })
+const exportError = ref('')
+const exporting = ref(false)
 const filtered = computed(() => {
   const term = props.keyword.trim().toLocaleLowerCase('zh-CN')
   return props.items.filter(row => (!props.lowStock || row.status === '紧张预警') && (!term || [
@@ -33,7 +39,20 @@ const pageNumbers = computed(() => {
 watch(() => [props.keyword, props.lowStock, pageSize.value], () => { page.value = 1 })
 watch(pageCount, value => { if (page.value > value) page.value = value })
 
-function reset() { emit('update:keyword', ''); page.value = 1 }
+function reset() { query.value = ''; onlyLowStock.value = false; page.value = 1 }
+async function exportInventory() {
+  if (!canSummary(props.user) || exporting.value) return
+  exporting.value = true
+  exportError.value = ''
+  try {
+    const blob = await props.api.download('/suppliers/inventory/export', {
+      keyword: props.keyword.trim(), low_stock: props.lowStock,
+    })
+    saveDownload(blob, '供货与库存.csv')
+  } catch (error) {
+    if (error.name !== 'AbortError') exportError.value = error.message
+  } finally { exporting.value = false }
+}
 function movePage(value) { if (!props.loading && value >= 1 && value <= pageCount.value) page.value = value }
 function statusClass(status) { return status === '紧张预警' ? 'is-warning' : status === '暂停供货' ? 'is-danger' : 'is-normal' }
 </script>
@@ -42,24 +61,33 @@ function statusClass(status) { return status === '紧张预警' ? 'is-warning' :
   <section class="panel ledger-panel" aria-labelledby="ledger-heading">
     <header class="panel-header ledger-heading">
       <div class="title-inline"><h2 id="ledger-heading">供货与库存台账</h2><span class="count-badge">{{ filtered.length }} 项</span></div>
-      <button type="button" class="btn btn-outline" :disabled="loading" @click="emit('retry')"><Icon name="refresh" :size="15" />刷新</button>
+      <div class="toolbar-actions">
+        <button v-if="canSummary(user)" type="button" class="btn btn-outline" :disabled="loading || exporting" @click="exportInventory">导出库存 CSV</button>
+        <button type="button" class="btn btn-outline" :disabled="loading" @click="emit('retry')"><Icon name="refresh" :size="15" />刷新</button>
+      </div>
     </header>
     <form class="filters ledger-filters" @submit.prevent="page = 1">
       <div class="search-field"><Icon name="search" :size="16" /><input v-model="query" type="search" aria-label="搜索库存" placeholder="搜索 SKU、品名或供应商" /></div>
+      <label class="support-filter"><input v-model="onlyLowStock" type="checkbox" />低库存预警</label>
       <button class="btn btn-outline" type="button" @click="reset">重置</button>
       <span class="ledger-record-count">共 {{ items.length }} 项供货记录</span>
     </form>
+    <div v-if="exportError" class="error-banner ledger-error" role="alert">{{ exportError }}</div>
     <div v-if="error" class="error-banner ledger-error" role="alert"><span>{{ error }}</span><button type="button" class="btn btn-outline" @click="emit('retry')">重试</button></div>
     <div v-else class="table-wrap" :aria-busy="loading">
       <table class="data-table ledger-table" aria-label="库存台账">
-        <thead><tr><th>SKU 编码</th><th>供货物料</th><th>所属供应商</th><th class="numeric">可用库存</th><th class="numeric">起订量</th><th class="numeric">交期天数</th><th>库存状态</th><th v-if="showCost" class="numeric">采购底价</th></tr></thead>
+        <thead><tr><th>SKU 编码</th><th>物料 / 服务</th><th>所属供应商</th><th class="numeric">可用库存</th><th class="numeric">起订量</th><th>交付时效</th><th>库存状态</th><th v-if="showCost" class="numeric">采购底价</th></tr></thead>
         <tbody><tr v-for="row in rows" :key="row.id">
           <td class="mono sku-cell">{{ row.sku_code }}</td>
           <td><div class="ledger-item"><strong :title="row.item_name">{{ row.item_name }}</strong><span :title="row.spec">{{ row.spec || '—' }}</span></div></td>
           <td><button type="button" class="ledger-supplier" :title="row.supplier_name" @click="emit('open-supplier', row.supplier_id)"><strong>{{ row.supplier_name }}</strong><span class="mono">{{ row.supplier_code }}</span></button></td>
           <td class="numeric" :class="{ 'stock-tight': row.status === '紧张预警' }">{{ formatNumber(row.available_stock) }}</td>
           <td class="numeric">{{ formatNumber(row.moq) }}</td>
-          <td class="numeric">{{ row.lead_time_days == null ? '待确认' : formatNumber(row.lead_time_days) }}</td>
+          <td class="timing-cell">
+            <span class="timing-label">{{ catalogLabels(row.supplier_type).timing }}</span>
+            <span v-if="catalogLabels(row.supplier_type).textTiming" class="timing-value" :title="row.completion_time_metric">{{ row.completion_time_metric || '—' }}</span>
+            <span v-else class="timing-value numeric">{{ row.lead_time_days == null ? '—' : formatNumber(row.lead_time_days) + ' 天' }}</span>
+          </td>
           <td><span class="ledger-status" :class="statusClass(row.status)"><i aria-hidden="true"></i>{{ row.status }}</span></td>
           <td v-if="showCost" class="numeric">{{ Object.hasOwn(row, 'unit_cost') ? formatMoney(row.unit_cost) : '—' }}</td>
         </tr></tbody>
@@ -80,7 +108,14 @@ function statusClass(status) { return status === '紧张预警' ? 'is-warning' :
 .ledger-filters .search-field { max-width: 360px; }
 .ledger-record-count { margin-left: auto; color: var(--text-secondary); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .ledger-error { margin: 0 16px 12px; }
-.ledger-table { min-width: 1040px; }
+.ledger-table { min-width: 960px; table-layout: fixed; }
+.ledger-table th:nth-child(1) { width: 100px; }
+.ledger-table th:nth-child(2) { width: 145px; }
+.ledger-table th:nth-child(3) { width: 190px; }
+.ledger-table th:nth-child(6) { width: 156px; }
+.timing-label { display: block; color: var(--text-secondary); font-size: 12px; line-height: 14px; }
+.timing-value { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; line-height: 16px; }
+.timing-cell .timing-value.numeric { text-align: left; }
 .ledger-table td { height: 44px; padding-top: 6px; padding-bottom: 6px; }
 .ledger-table .numeric { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .sku-cell { font-size: 12px; color: var(--text-secondary); white-space: nowrap; }

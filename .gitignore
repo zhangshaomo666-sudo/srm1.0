@@ -6,6 +6,7 @@ __pycache__/
 htmlcov/
 .env
 /skill/config.json
+/backend/data/uploads/
 *.db
 *.db-shm
 *.db-wal

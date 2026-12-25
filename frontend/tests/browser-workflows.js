@@ -36,6 +36,7 @@ async (page) => {
   await form.waitFor({ state: 'hidden' })
   await drawer.getByText('浏览器验收内部备注', { exact: true }).waitFor()
   await drawer.getByRole('button', { name: '关闭窗口' }).click()
+  await page.getByLabel('账号菜单').selectOption('EMP003')
   await page.getByRole('button', { name: '审计日志', exact: true }).click()
   await page.getByRole('button', { name: '展开', exact: true }).first().click()
   await page.getByText('浏览器验收内部备注', { exact: true }).waitFor()

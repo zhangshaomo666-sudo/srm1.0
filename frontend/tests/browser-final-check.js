@@ -8,25 +8,20 @@ async (page) => {
     await identity.selectOption('EMP003')
     await response
   }
-  if (await page.getByRole('button', { name: '展开侧边栏', exact: true }).count()) await page.getByRole('button', { name: '展开侧边栏', exact: true }).click()
   await page.getByRole('button', { name: '供应总览', exact: true }).click()
   const grades = page.getByRole('button', { name: '等级', exact: true })
   await grades.click()
   await page.getByRole('img', { name: '供应商按等级分布环形图' }).waitFor()
   await page.getByRole('button', { name: '类别', exact: true }).click()
-  const tree = page.locator('.sidebar').getByRole('button', { name: '供应商名录', exact: true })
-  if (await tree.getAttribute('aria-expanded') === 'false') await tree.click()
-  await page.getByRole('button', { name: '全部供应商', exact: true }).click()
+  await page.getByRole('button', { name: '供应商名录', exact: true }).click()
   await page.waitForFunction(() => document.querySelector('.supplier-panel .table-wrap[aria-busy="false"]'))
-  for (const name of ['逾期跟进', '资质预警']) {
-    await page.locator('.sidebar').getByRole('button', { name, exact: true }).click()
-    await page.waitForFunction(label => document.querySelector('.breadcrumbs')?.textContent.includes(label), name)
-    await page.getByLabel('需支持', { exact: true }).check()
-    if (await page.getByRole('alert').count()) throw new Error(`Scope filter failed: ${name}`)
-    await page.locator('.directory-filters').getByRole('button', { name: '重置', exact: true }).click()
-    if (await page.locator('.sidebar').getByRole('button', { name, exact: true }).getAttribute('aria-current') !== 'page') throw new Error(`Reset displaced scope: ${name}`)
-  }
-  await page.locator('.sidebar').getByRole('button', { name: '全部供应商', exact: true }).click()
+  const reset = page.locator('.directory-filters').getByRole('button', { name: '重置', exact: true })
+  await page.getByLabel('逾期跟进', { exact: true }).check()
+  await page.getByLabel('资质状态', { exact: true }).selectOption('alert')
+  await page.getByLabel('需支持', { exact: true }).check()
+  if (await page.getByRole('alert').count()) throw new Error('Combined filters failed')
+  await reset.click()
+  if (await page.getByLabel('逾期跟进', { exact: true }).isChecked()) throw new Error('Reset left overdue filter')
   await page.getByRole('button', { name: '详情', exact: true }).first().waitFor()
   await page.getByRole('button', { name: '详情', exact: true }).first().click()
   let drawer = page.getByRole('dialog', { name: '供应商详情' })
@@ -51,5 +46,5 @@ async (page) => {
   await page.screenshot({ path: 'output/playwright/srm-mobile-inventory.png' })
   await page.keyboard.press('Escape')
   await page.setViewportSize({ width: 1600, height: 1100 })
-  return { passed: ['chart dimensions', 'scope-preserving secondary filters', 'nested modal scroll restore', 'identity clearing', '390px responsive layout'] }
+  return { passed: ['chart dimensions', 'combined directory filters and reset', 'nested modal scroll restore', 'identity clearing', '390px responsive layout'] }
 }

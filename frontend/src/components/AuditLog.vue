@@ -27,8 +27,10 @@ let disposed = false
 const actionNames = {
   create: '新建档案', update: '编辑档案', change_stage: '阶段变更', assign: '转派负责',
   add_followup: '新增跟进', followup_sync: '跟进同步', create_item: '新增物料', update_item: '库存维护',
+  upload_attachment: '上传附件',
+  issue_switch_token: '签发令牌', revoke_switch_token: '吊销令牌', use_switch_token: '令牌访问',
 }
-const targetNames = { supplier: '供应商', supplier_item: '供货物料', followup: '考察跟进' }
+const targetNames = { supplier: '供应商', supplier_item: '供货物料', followup: '考察跟进', demo_switch_token: '短时令牌' }
 const fieldNames = {
   id: '记录编号', supplier_id: '供应商编号', supplier_code: '业务编码', supplier_name: '供应商名称',
   supplier_type: '供应类别', grade: '供应等级', stage: '合作阶段', contact_name: '联系人', contact_info: '联系方式',
@@ -40,6 +42,8 @@ const fieldNames = {
   item_name: '物料名称', spec: '规格型号', available_stock: '参考库存', moq: '起订量',
   unit_cost: '参考底价', status: '供货状态', operator_id: '操作人员', followup_date: '沟通时间',
   followup_method: '沟通方式', content: '沟通内容', result: '沟通结果', next_plan: '下一步计划', stage_after: '跟进阶段', seed_key: '样本标识',
+  sub_category: '二级分类', completion_time_metric: '完成时间指标', attachment_id: '附件编号',
+  original_filename: '文件名', size_bytes: '大小（字节）', content_type: '文件类型', category: '附件分类', uploaded_by: '上传人员',
 }
 
 function personName(id) {
@@ -67,7 +71,7 @@ function changes(row) {
 function formatValue(value, field) {
   if (value === null || value === undefined || value === '') return '—'
   if (typeof value === 'boolean') return value ? '是' : '否'
-  if (['owner_id', 'operator_id', 'support_assignee_id'].includes(field)) return personName(value)
+  if (['owner_id', 'operator_id', 'support_assignee_id', 'uploaded_by'].includes(field)) return personName(value)
   if (field === 'collaborator_ids' && Array.isArray(value)) return value.map(personName).join('、') || '—'
   if (typeof value === 'object') return JSON.stringify(value)
   return String(value)
@@ -146,8 +150,8 @@ onBeforeUnmount(() => { disposed = true; requestVersion += 1 })
             <template v-for="row in rows" :key="row.id">
               <tr :class="{ 'audit-expanded': expanded.has(row.id) }">
                 <td class="audit-time">{{ formatTime(row.created_at) }}</td>
-                <td>{{ personName(row.user_id) }}</td>
-                <td><span class="badge" :class="row.client_source === 'ai_skill' ? 'audit-ai' : 'badge-muted'">{{ row.client_source === 'ai_skill' ? 'AI 助理' : '网页端' }}</span></td>
+                <td>{{ row.user_id == null ? '本地令牌管理' : personName(row.user_id) }}</td>
+                <td><span class="badge" :class="row.client_source === 'ai_skill' ? 'audit-ai' : 'badge-muted'">{{ row.client_source === 'ai_skill' ? 'AI 助理' : '网页端' }}</span><span v-if="row.switch_token_id && row.target_type !== 'demo_switch_token'" class="audit-target-id" :title="`短时令牌 #${row.switch_token_id}`">#{{ row.switch_token_id }}</span></td>
                 <td>{{ actionNames[row.action] || row.action }}</td>
                 <td><span>{{ targetNames[row.target_type] || row.target_type }}</span><span class="audit-target-id">#{{ row.target_id }}</span></td>
                 <td class="audit-summary"><span :title="changes(row).map(change => change.label).join('、')">{{ changes(row).slice(0, 3).map(change => change.label).join('、') }}{{ changes(row).length > 3 ? ` 等 ${changes(row).length} 项` : '' }}</span></td>

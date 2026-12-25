@@ -10,10 +10,7 @@ async (page) => {
     await identity.selectOption('EMP002')
     await ready
   }
-  if (await page.getByRole('button', { name: '展开侧边栏', exact: true }).count()) await page.getByRole('button', { name: '展开侧边栏', exact: true }).click()
-  const tree = page.locator('.sidebar').getByRole('button', { name: '供应商名录', exact: true })
-  if (await tree.getAttribute('aria-expanded') === 'false') await tree.click()
-  await page.getByRole('button', { name: '全部供应商', exact: true }).click()
+  await page.getByRole('button', { name: '供应商名录', exact: true }).click()
   await page.waitForFunction(() => document.querySelector('.supplier-panel .table-wrap[aria-busy="false"]'))
   await page.getByLabel('搜索供应商').fill('前端验收材料供应商')
   await page.waitForFunction(() => [...document.querySelectorAll('.supplier-table tbody tr')].length > 0 && [...document.querySelectorAll('.supplier-table tbody tr')].every(row => row.textContent.includes('前端验收材料供应商')))

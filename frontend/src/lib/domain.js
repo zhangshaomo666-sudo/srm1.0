@@ -1,4 +1,10 @@
 export const TYPES = ['原材料', '代工生产', '物流仓储', '耗材辅料', '服务外包']
+export const SERVICE_SUB_CATEGORIES = ['法务外包', '财务外包', 'IT外包', '人力资源外包', '咨询服务']
+// The local account switcher uses fixed demo choices, independent of the scoped staff directory.
+export const DEMO_ACCOUNT_CHOICES = [
+  ['EMP002', '总经理'], ['EMP003', '采购总监'], ['EMP004', '采购员甲'],
+  ['EMP005', '采购员乙'], ['EMP006', '质检支持'], ['EMP008', '一线业务员'], ['EMP010', '系统管理员'],
+]
 export const GRADES = ['A级核心', 'B级常规', 'C级备选', '待评估']
 export const STAGES = ['初次寻源', '资质初审', '打样评测', '商务议价', '合格准入', '观察整改', '冻结停用']
 export const SOURCES = ['行业展会', '主动寻源', '内部推荐', '官网询盘', '招标入库', '其他']

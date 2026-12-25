@@ -16,7 +16,7 @@ npm run dev
 
 访问 [供应商工作台](http://127.0.0.1:5174)。开发端口默认 `5174`，`/api` 代理至 `http://127.0.0.1:8001`；可通过 `frontend/.env` 覆盖 `frontend/.env.example` 中的配置。现有 CRM 端口和代码不受影响。
 
-已提供供应商总览、权限内 KPI、准入漏斗和类别/等级分布、类别与快捷筛选、分页、合规导出、查重表单、考察时间轴、供货库存维护、负责人转派和审计 Diff。右上角可切换十个演示身份；页面权限与后端一致。无看板权限的身份只展示可见名录和预警指标，不请求受限汇总，隐藏年采额。
+已提供供应商总览、权限内 KPI、准入与类别分布、名录筛选、分页、合规导出、查重、考察时间轴、供货目录、负责人转派和审计 Diff。右上角可切换七个演示身份。无看板权限的身份仅可见权限内名录和预警指标。
 
 ```powershell
 npm run build
@@ -36,7 +36,7 @@ python .\skill\srm_query.py check-inventory --sku SKU-A100 --only-qualified --al
 
 地址依次取 `--api-base`、`SRM_API_BASE`、`api_base_url`、`http://127.0.0.1:8001`。身份依次取 `--user-id`、`SRM_USER_ID`、`default_user_id`、`EMP008`。所有请求固定使用 `X-Client-Source: ai_skill`，查询结果按后端权限脱敏。CLI 输出的 `request_user_id` 用于标注实际使用的工号。部署配置 `skill/config.json` 已由 Git 忽略，ZIP 中只包含配置模板。
 
-七个子命令为 `search-suppliers`、`check-inventory`、`get-supplier-detail`、`get-supplier-alerts`、`get-supplier-summary`、`add-supplier-followup`、`update-supplier-stage`。使用 `python .\skill\srm_query.py --help` 或对应子命令的 `--help` 查看参数。CLI 不提供删除、冻结停用或任意端点调用，写入不会自动重试。
+CLI 提供名录、库存、详情、预警和汇总查询，以及建档、编辑主档、新增和编辑供货项、追加跟进、更新常规阶段。使用 `python .\skill\srm_query.py --help` 或对应子命令的 `--help` 查看参数。CLI 不提供删除、冻结停用或锁库，写入失败不会自动重试。
 
 默认库存查询保留所有合作阶段，常规询货应显式加 `--only-qualified`；使用 `--all` 读取所有可见分页，避免把第一页当成全量。`--only-qualified` 只筛选准入阶段和供货状态，资质、跟进风险应通过预警核对。详情按编码或名称精确匹配并拒绝同名歧义，最多返回最近 5 条可见跟进。看板无权限时保留后端 403，不在客户端构造替代统计。
 
@@ -46,13 +46,25 @@ python .\skill\srm_query.py check-inventory --sku SKU-A100 --only-qualified --al
 
 ```powershell
 .\.venv\Scripts\python .\scripts\package_srm_skill.py
-# 需已有可访问的、已初始化的 SRM 服务；只查询，不写业务数据。
-.\.venv\Scripts\python .\scripts\test_srm_skill_inventory.py --api-base http://127.0.0.1:8001
+# 使用下节签发的采购总监令牌执行只读业务验收。
+.\.venv\Scripts\python .\scripts\test_srm_skill_inventory.py --api-base http://127.0.0.1:8001 --manager-switch-token $grant.token
 # 全部后端与 CLI 回归，写入测试仅使用临时数据库和临时端口。
 .\.venv\Scripts\python -m pytest -q
 ```
 
 验收脚本分别用 `EMP003` 采购总监和 `EMP008` 业务员调用真正的 CLI，确认前者可见底价、后者可见库存/交期且敏感字段缺失。可用 `--manager-user`、`--sales-user` 指定测试环境中的对应身份。打包脚本只包含明确列出的发布文件，输出可复现的 `dist/srm-skill.zip`；阶段 2 记录见 [验证摘要](docs/STAGE2_VALIDATION.md)。
+
+### AI 短时令牌
+
+默认严格模式只校验 `ai_skill` 通道。默认业务员工号 EMP008 可直接查询，其他工号须出示为本人签发的 SRM 令牌。管理员在本机通过环境变量或后端本地配置设置 `DEMO_SWITCH_PIN`，并在启动后执行以下命令。PIN 留空会关闭签发和吊销。`DEMO_SWITCH_TTL_MINUTES` 默认 15，单次上限 60 分钟。开关和默认工号分别为 `AI_ROLE_SWITCH_STRICT`、`AI_DEFAULT_USER_ID`。
+
+```powershell
+$grant = .\.venv\Scripts\python .\scripts\issue_switch_token.py issue --target EMP003 --reason "验收采购看板" --ttl 15 | ConvertFrom-Json
+.\.venv\Scripts\python .\skill\srm_query.py --user-id EMP003 --switch-token $grant.token get-supplier-summary
+.\.venv\Scripts\python .\scripts\issue_switch_token.py revoke --token-id $grant.token_id
+```
+
+签发与吊销走 `POST /api/demo/switch-tokens` 和 `POST /api/demo/switch-tokens/revoke`，由 `X-Demo-Switch-Pin` 鉴权。令牌明文仅在签发响应返回一次，认证凭据存为 SHA-256 哈希。审计关联编号，历史审计保留原值。演示 Web 身份机制仍限可信本地环境，远程调用应使用可信 HTTPS。
 
 ## 本地启动
 
@@ -77,7 +89,7 @@ SRM_DATABASE_URL=sqlite:///./data/srm.db
 SRM_DEMO_AUTH_ENABLED=true
 ```
 
-相对 SQLite 路径以 `backend/` 为基准。默认数据库为 `backend/data/srm.db`，操作系统环境变量可覆盖 `.env`。`.env`、数据库、虚拟环境和缓存均由 Git 忽略。启动时建表，演示数据由种子命令写入。重复执行种子命令只补缺失记录，保留已有业务修改。
+相对 SQLite 路径以 `backend/` 为基准。默认数据库为 `backend/data/srm.db`，操作系统环境变量可覆盖 `.env`。Git 忽略本地配置、SQLite 数据库和 `backend/data/uploads/`。启动时增量建表，方案 B 的演示数据通过种子命令回填。
 
 ## 请求身份与演示账号
 
@@ -85,20 +97,17 @@ SRM_DEMO_AUTH_ENABLED=true
 
 | 员工工号 | 本地 ID | 职务 | 角色值 | 范围 |
 | --- | ---: | --- | --- | --- |
-| EMP001 | 1 | 董事长 | `decision_maker` | 全公司 |
-| EMP002 | 2 | 总经理 | `company_leader` | 全公司 |
-| EMP003 | 3 | 采购总监 | `department_manager` | `procurement` 部门 |
-| EMP004 | 4 | 采购专员 | `buyer` | 本人；网页端另含协作 |
-| EMP005 | 5 | 采购专员 | `buyer` | `procurement_other` 部门本人记录 |
-| EMP006 | 6 | 质检支持 | `presales_support` | 需支持且指派本人 |
-| EMP007 | 7 | 法务支持 | `presales_support` | 需支持且指派本人 |
-| EMP008 | 8 | 一线业务员 | `salesperson` | 脱敏名录与参考库存 |
-| EMP009 | 9 | 市场专员 | `marketing` | 脱敏名录与参考库存 |
+| EMP002 | 2 | 林总经理 | `company_leader` | 全公司，150 家种子供应商 |
+| EMP003 | 3 | 周采购总监 | `department_manager` | 采购部，150 家种子供应商 |
+| EMP004 | 4 | 采购员甲 | `buyer` | 采购部，本人负责 50 家；网页端另含脱敏协作 |
+| EMP005 | 5 | 采购员乙 | `buyer` | 采购部，本人负责 50 家；网页端另含脱敏协作 |
+| EMP006 | 6 | 质检支持 | `presales_support` | 需支持且指派本人，含原法务支持职责 |
+| EMP008 | 8 | 一线业务员 | `salesperson` | 脱敏名录、参考库存及时效，Skill 默认身份 |
 | EMP010 | 10 | 系统管理员 | `system_admin` | 审计日志；无业务访问 |
 
 这些请求头用于本地演示身份选择，不能作为生产环境身份认证。默认只监听本机回环地址；演示期间请保持这一设置，避免将可自由选择身份的接口暴露到公共网络。设置 `SRM_DEMO_AUTH_ENABLED=false` 会关闭该身份入口，所有业务请求返回 401；生产部署需接入可信身份提供方。健康检查与 OpenAPI 文档不要求演示身份。
 
-角色值沿用 CRM 规范，并新增采购专员 `buyer`。当前 CRM 基线使用 `chairman`、`ceo` 等演示身份标识，并未保存 EMP 工号；SRM 按本期要求独立建立 EMP001–EMP010。后续双 Skill 接入时需显式配置身份映射，本阶段不修改 CRM 的账号或数据。
+EMP001、EMP007、EMP009 已停用，旧库保留历史账号引用。跨系统调用需显式配置已确认的员工映射。
 
 查询示例：
 
@@ -113,13 +122,14 @@ Invoke-RestMethod 'http://127.0.0.1:8001/api/suppliers/inventory?sku=SKU-A100&on
 
 | 方法 | 路径 | 用途 |
 | --- | --- | --- |
-| GET | `/api/users` | 已启用的演示员工名录（数组，需有效身份） |
+| GET | `/api/users` | 当前身份有权限查看的启用员工（数组） |
 | GET | `/api/suppliers` | 供应商分页、筛选及脱敏目录 |
 | GET | `/api/suppliers/inventory` | 按 `sku` 精确查询或 `keyword` 搜索品名/SKU；支持 `only_qualified` |
 | GET | `/api/suppliers/summary` | 权限范围内的看板指标及类别、阶段、等级分布 |
 | GET | `/api/suppliers/alerts` | 逾期跟进、资质临期/过期及库存紧张预警 |
 | GET | `/api/suppliers/duplicates` | 使用 `supplier_name` / `contact_info` 查重，支持 `exclude_id` |
 | GET | `/api/suppliers/export` | UTF-8 BOM CSV 导出 |
+| GET | `/api/suppliers/inventory/export` | 目录 CSV，包含交付时效字段 |
 | GET | `/api/suppliers/{id}` | 主档、供货目录及考察时间轴 |
 | POST | `/api/suppliers` | 新建供应商，缺省时生成唯一业务编码 |
 | PATCH | `/api/suppliers/{id}` | 更新主档，字段 Diff 留痕 |
@@ -127,35 +137,42 @@ Invoke-RestMethod 'http://127.0.0.1:8001/api/suppliers/inventory?sku=SKU-A100&on
 | POST | `/api/suppliers/{id}/assignment` | 负责人和协作人转派 |
 | POST | `/api/suppliers/{id}/followups` | 追加考察/沟通记录并回写主档 |
 | POST | `/api/suppliers/{id}/items` | 新增供货目录 |
-| PATCH | `/api/suppliers/{id}/items/{item_id}` | 维护库存、MOQ、交期与底价 |
+| PATCH | `/api/suppliers/{id}/items/{item_id}` | 维护库存、MOQ、分类时效与底价 |
+| GET/POST | `/api/suppliers/{id}/attachments` | 授权列表、上传附件 |
+| GET | `/api/suppliers/{id}/attachments/{attachment_id}/download` | 通过权限校验后下载 |
 | GET | `/api/audit-logs` | 按权限查看审计 Diff |
 
-供应商列表支持 `keyword`、`supplier_type`、`stage`、`grade`、`owner_id`、`need_support`、`overdue` 和 `qualification_status` 筛选。资质状态为 `expired`、`expiring`、`valid`、`missing`；到期当天至未来 30 天（含两端）为临期，早于当天为过期。冻结停用供应商不计入逾期跟进。
+供应商列表支持 `keyword`、`supplier_type`、`sub_category`、`stage`、`grade`、`owner_id`、`need_support`、`overdue`、`low_stock` 和 `qualification_status` 筛选。资质状态为 `expired`、`expiring`、`valid`、`missing`；到期当天至未来 30 天（含两端）为临期，早于当天为过期。冻结停用供应商不计入逾期跟进。
 
-库存查询的 `only_qualified` 默认为 `false`，因此可能包含未准入供应商及暂停供货物料；显式传 `true` 时仅返回「合格准入」供应商，且排除「暂停供货」物料。专项物料交期为空时回退到供应商默认交期，两者都未维护时返回 `null`。同时传 `sku` 和 `keyword` 时两项条件均需满足。
+库存查询的 `only_qualified` 默认为 `false`，显式传 `true` 时仅返回「合格准入」供应商，且排除「暂停供货」目录项。非服务外包的目录交期为空时回退到供应商默认交期。服务外包使用最多 200 字符的可空完成时间指标，自定义二级分类最多 100 字符。两种时效字段仍保留在数据库。API 返回不适用的字段为 `null`，CLI 仅展示适用字段。
 
-预警接口返回 `overdue`、`qualification_expiring`、`qualification_expired` 和 `tight_inventory` 四组列表；`expire_days` 默认 30，可设为 0–365。看板接口仅允许董事长、总经理和采购总监访问，返回 `total`、`qualified_count`、`a_grade_ratio`、`estimated_annual_amount`、资质/库存预警计数及 `by_type`、`by_stage`、`by_grade` 分组；`a_grade_ratio` 为 0–1 比例。
+预警接口返回 `overdue`、`qualification_expiring`、`qualification_expired` 和 `tight_inventory` 四组列表。`expire_days` 默认 30，可设为 0–365。看板仅允许总经理和采购总监访问，返回 `total`、`qualified_count`、`a_grade_ratio`、`estimated_annual_amount`、资质/库存预警计数及 `by_type`、`by_stage`、`by_grade` 分组。
 
 新建供应商必填 `supplier_name`、`supplier_type`、`contact_name`、`contact_info`、`source_channel`。默认等级为「待评估」、阶段为「初次寻源」；`need_support=true` 时需提供非空 `support_detail`。采购专员默认归属本人；总经理创建时须显式指定有效采购人员的 `owner_id`。负责人、协作人和支持人的角色及状态均在服务端校验。
 
 ## 权限与脱敏
 
-- 董事长可查看、导出、追加批示和冻结停用；不能新建、常规编辑或转派。总经理可管理全公司业务。
-- 采购总监可管理本部门供应商，并查看本部门审计和汇总。所有列表、库存、预警和统计先限定可见范围。
+- 总经理可管理全公司业务，采购总监可管理本部门供应商并查看本部门审计和汇总。两者可在网页端冻结停用。采购部合并后，本部门审计包含合并前的采购记录，保持原操作人与原部门。
 - 采购专员只可编辑本人主档和物料；网页端可查看及跟进协作记录，但隐藏协作记录的商业敏感字段。`ai_skill` 来源进一步限制为本人记录。
-- 质检/法务仅可查看需支持且指派本人的记录、追加评审反馈；不能编辑主档、库存或推进阶段。
-- 业务员与市场人员只读；供应商名称、合作阶段、参考库存、MOQ 和交期可见。底价 `unit_cost`、账期 `payment_terms`、年采额 `estimated_annual_amount`、联系方式 `contact_info`、备注 `remark` 等敏感字段直接省略。
-- 系统管理员可查看审计，无供应商业务访问和写入权限。所有角色均无物理删除 API。
+- 质检支持仅可查看已指派且需支持开启的记录、下载附件、追加评审反馈，关单撤销访问。底价、账期和其他人员的跟进正文保持脱敏。
+- 一线业务员只读，可查基础名录、库存、MOQ、交期或完成时间指标。商业字段省略，查重、看板、导出、下载附件和七个核心写接口返回 403。
+- 系统管理员可查看审计。业务查询、写入及下载附件返回 403。所有角色均无物理删除或修改已记历史的 API。
 
 采购专员与所有 `ai_skill` 请求均禁止置为 `冻结停用`，包括通过新建、主档编辑或跟进的 `stage_after` 间接变更。写入模型拒绝未声明字段，负责人/协作人须走单独转派接口。
 
-查重命中权限外记录时只返回 `restricted_match` 提示，不返回记录 ID、名称、负责人、联系方式或命中数量。CSV 导出限董事长、总经理和采购总监，沿用访问范围与脱敏策略；所有单元格执行公式注入防护，文件包含 UTF-8 BOM。
+查重命中权限外记录时只返回 `restricted_match` 提示，隐藏记录身份及数量。CSV 导出限总经理和采购总监，沿用访问范围与脱敏策略，所有单元格执行公式注入防护，文件包含 UTF-8 BOM。
 
 每次业务变更与审计在同一事务提交。审计保存操作人、`web`/`ai_skill` 来源、操作目标及 `changes_json` 字段前后值；库存维护及跟进回写同样留痕。
 
 ## 数据与测试
 
-种子数据包含 10 名员工、5 类共 150 家虚构供应商（每类 30 家）、450 条供货目录和 600 条考察跟进。初始化当天有 29 家资质预警、79 条低库存和 26 家逾期跟进。保留跨部门协作、支持指派、资质到期边界和查重样本，联系方式继续使用星号遮挡的号码和保留域名。
+空库初始化包含 7 名启用员工、150 家虚构供应商、450 条目录和 600 条考察记录。原材料、代工生产、物流仓储、耗材辅料各 32 家，服务外包 22 家。责任档案由采购总监和甲乙各负责 50 家。初始化当天有 29 家资质预警、79 条低库存和 26 家逾期跟进。
+
+升级旧库前备份 SQLite。下列命令可对指定本地文件重放方案 B。它合并旧采购团队、停用旧账号并回填空白服务二级分类，保护已有自定义值、非种子档案和历史审计。对同一个文件可以重复执行。
+
+```powershell
+.\.venv\Scripts\python -m backend.seed_data --database backend/data/srm.db
+```
 
 ```powershell
 .\.venv\Scripts\python -m pytest -q

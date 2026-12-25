@@ -12,6 +12,7 @@ from backend.models import Role, Stage, Supplier
 class Actor:
     user: object
     client_source: str
+    switch_token_id: int | None = None
 
 
 LEADERS = {Role.DECISION_MAKER, Role.COMPANY_LEADER}
@@ -98,10 +99,10 @@ def require_stage(actor, supplier, stage):
         require_edit(actor, supplier)
 
 
-SENSITIVE_FIELDS = {"contact_name", "contact_info", "payment_terms", "estimated_annual_amount", "remark"}
+SENSITIVE_FIELDS = {"contact_name", "contact_info", "payment_terms", "estimated_annual_amount", "remark", "support_detail"}
 CATALOG_FIELDS = {
     "id", "supplier_code", "supplier_name", "supplier_type", "grade", "stage", "lead_time_days",
-    "qualification_expire_at", "qualification_status", "followup_overdue", "items",
+    "qualification_expire_at", "qualification_status", "followup_overdue", "items", "sub_category",
 }
 
 

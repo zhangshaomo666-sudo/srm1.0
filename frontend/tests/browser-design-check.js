@@ -25,11 +25,7 @@ async (page) => {
       await page.getByRole('heading', { name: '审计日志', exact: true }).first().waitFor()
       return
     }
-    const expand = page.getByRole('button', { name: '展开侧边栏', exact: true })
-    if (await expand.count()) await expand.click()
-    const tree = page.locator('.sidebar').getByRole('button', { name: '供应商名录', exact: true })
-    if (await tree.getAttribute('aria-expanded') === 'false') await tree.click()
-    const directoryButton = page.getByRole('button', { name: '全部供应商', exact: true })
+    const directoryButton = page.getByRole('button', { name: '供应商名录', exact: true })
     if (await directoryButton.count()) await directoryButton.click()
     await page.locator('.supplier-table tbody tr').first().waitFor()
     await page.waitForFunction(() => document.querySelector('.table-wrap[aria-busy="false"]'))
@@ -65,13 +61,13 @@ async (page) => {
         .filter(element => ['borderTopLeftRadius', 'borderTopRightRadius', 'borderBottomLeftRadius', 'borderBottomRightRadius']
           .some(property => parseFloat(style(element)[property]) > 10))
         .map(element => element.className)
-      const brand = document.querySelector('.brand-mark')
+      const brand = document.querySelector('.brand img')
       const brandStyle = brand ? style(brand) : null
       return {
         incorrectTokens, prohibitedEffects, oversizeRadii,
         sidebar: rect('.sidebar')?.width,
         topbar: rect('.topbar')?.height,
-        navHeights: nodes('.nav-item').filter(visible).map(element => element.getBoundingClientRect().height),
+        navHeight: rect('.module-entry')?.height,
         filterHeights: nodes('.directory-filters > select, .directory-filters > button, .directory-filters > label, .directory-filters .search-field').filter(visible)
           .map(element => ({ element: element.tagName, height: element.getBoundingClientRect().height })),
         filterTops: nodes('.directory-filters > select, .directory-filters > button, .directory-filters > label, .directory-filters .search-field').filter(visible)
@@ -90,19 +86,19 @@ async (page) => {
     await page.setViewportSize({ width: 1600, height: 1100 })
     const favicon = await page.locator('link[rel="icon"]').evaluate(element => element.href)
     const iconUrl = new URL(favicon)
-    assert(iconUrl.pathname.endsWith('/favicon.svg') && iconUrl.searchParams.has('v'), 'Favicon URL needs the Vite asset path and cache version')
+    assert(iconUrl.pathname.endsWith('/favicon.png') && iconUrl.searchParams.has('v'), 'Favicon URL needs the Vite asset path and cache version')
     const iconResponse = await page.request.get(favicon)
-    assert(iconResponse.ok() && iconResponse.headers()['content-type'].includes('image/svg+xml'), 'Favicon request failed')
-    assert((await iconResponse.text()).includes('fill="#6A1B9A"'), 'Favicon does not use TsingWin purple')
-    results.push('versioned purple SVG favicon served by the browser origin')
+    assert(iconResponse.ok() && iconResponse.headers()['content-type'].includes('image/png'), 'Favicon request failed')
+    assert((await iconResponse.body()).subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])), 'Favicon is not a PNG')
+    results.push('versioned PNG favicon served by the browser origin')
     await ready('EMP003')
     const measured = await geometry()
     assert(measured.incorrectTokens.length === 0, `Design token mismatch: ${JSON.stringify(measured.incorrectTokens)}`)
-    assert(measured.sidebar >= 228 && measured.sidebar <= 240, `Sidebar must be 228–240px, got ${measured.sidebar}`)
+    assert(measured.sidebar === 210, `Sidebar must be 210px, got ${measured.sidebar}`)
     assert(measured.topbar === 52, `Topbar must be 52px, got ${measured.topbar}`)
-    assert(measured.navHeights.every(height => height >= 34 && height <= 36), `Navigation height mismatch: ${measured.navHeights}`)
+    assert(measured.navHeight === 40, `Module entry height mismatch: ${measured.navHeight}`)
     assert(measured.filterHeights.every(({ height }) => height >= 32 && height <= 34), `Filter controls are not 32–34px: ${JSON.stringify(measured.filterHeights)}`)
-    assert(measured.filterTops.length >= 5 && new Set(measured.filterTops).size === 1, `Desktop directory toolbar must form one row: ${measured.filterTops}`)
+    assert(measured.filterTops.length >= 8 && new Set(measured.filterTops).size <= 2, 'Desktop directory filters must fit within two rows')
     assert(measured.primaryActions === 1, 'Directory toolbar must keep one primary action')
     assert(await page.locator('.category-tabs, .quick-filter-bar, [aria-label="资质筛选"]').count() === 0, 'Duplicate directory navigation controls remained')
     assert(measured.rowHeights.length > 0 && measured.rowHeights.every(height => height >= 42 && height <= 44), `Supplier row density mismatch: ${measured.rowHeights}`)
@@ -112,20 +108,16 @@ async (page) => {
     assert(measured.prohibitedEffects.length === 0, `Prohibited page effect: ${JSON.stringify(measured.prohibitedEffects.slice(0, 8))}`)
     assert(measured.oversizeRadii.length === 0, `Container radius exceeds 10px: ${measured.oversizeRadii}`)
     const sidebar = page.locator('.sidebar')
-    assert(await sidebar.getByText('TsingWin', { exact: true }).isVisible(), 'TsingWin wordmark missing')
-    const colors = element => [getComputedStyle(element).backgroundColor, getComputedStyle(element).color]
-    const child = sidebar.getByRole('button', { name: '全部供应商', exact: true })
-    await page.waitForFunction(() => getComputedStyle(document.querySelector('.nav-child[aria-current="page"]')).backgroundColor === 'rgb(243, 232, 255)')
-    assert((await child.evaluate(colors)).join('|') === 'rgb(243, 232, 255)|rgb(106, 27, 154)', 'Selected category color mismatch')
-    const overview = sidebar.getByRole('button', { name: '供应总览', exact: true })
-    await overview.click()
-    await page.mouse.move(700, 20)
-    await page.waitForFunction(() => getComputedStyle(document.querySelector('.nav-item[aria-current="page"]')).backgroundColor === 'rgb(106, 27, 154)')
-    assert((await overview.evaluate(colors)).join('|') === 'rgb(106, 27, 154)|rgb(255, 255, 255)', 'Selected top-level item color mismatch')
-    await child.click()
-    results.push('TsingWin design tokens, branding and two selected navigation states')
+    const logo = sidebar.getByRole('img', { name: 'TsingWin', exact: true })
+    assert(await logo.evaluate(image => image.complete && image.naturalWidth > 0 &&
+      Math.abs(image.width / image.height - image.naturalWidth / image.naturalHeight) < .15 && image.src.includes('tsingwin-logo')), 'Official logo is missing or distorted')
+    assert(await sidebar.getByRole('button').allTextContents().then(labels => labels.join('').trim()) === '供应商管理', 'Sidebar must have only one module')
+    const tabs = page.getByRole('navigation', { name: '供应商工作区' })
+    assert((await tabs.getByRole('button').allTextContents()).join('|') === '供应总览|供应商名录|供货与库存台账|预警总览|审计日志', 'Workspace tabs missing')
+    results.push('official TsingWin logo, one module and five workspace tabs')
     for (const width of [1280, 1366, 1440]) {
       await page.setViewportSize({ width, height: 900 })
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 2), 'Page overflows at notebook width')
       const actions = await page.locator('.supplier-table tbody .row-actions').first().evaluate(element => {
         const wrap = element.closest('.table-wrap')
         const bounds = wrap.getBoundingClientRect()
@@ -140,7 +132,7 @@ async (page) => {
       assert(actions.tableFits && actions.buttons.join('|') === '详情|编辑', `${width}px directory actions clipped: ${JSON.stringify(actions)}`)
     }
     results.push('full-width Details and Edit actions at 1280px, 1366px and 1440px')
-    results.push('single-row KPI metrics and filter toolbar, compact controls and 42–44px supplier rows')
+    results.push('single-row KPIs, compact filter controls and 42–44px supplier rows')
     results.push('no gradients, glass, page shadows, decorative KPI icons or oversized corners')
 
     await page.getByRole('button', { name: '详情', exact: true }).first().click()

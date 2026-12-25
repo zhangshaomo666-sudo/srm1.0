@@ -5,6 +5,7 @@ from enum import Enum
 from sqlalchemy import inspect
 
 from backend.core.rbac import redact_followup, redact_item, redact_supplier
+from backend.models.enums import SupplierType
 
 
 def json_value(value):
@@ -35,15 +36,23 @@ def qualification_status(expiry, today=None):
 
 def item_data(actor, supplier, item, *, inventory=False):
     data = columns(item)
-    data["lead_time_days"] = item.lead_time_days if item.lead_time_days is not None else supplier.lead_time_days
+    data["supplier_type"] = json_value(supplier.supplier_type)
+    if supplier.supplier_type == SupplierType.OUTSOURCING:
+        data["lead_time_days"] = None
+        data["completion_time_metric"] = item.completion_time_metric or None
+    else:
+        data["lead_time_days"] = item.lead_time_days if item.lead_time_days is not None else supplier.lead_time_days
+        data["completion_time_metric"] = None
     if inventory:
         data.update(supplier_code=supplier.supplier_code, supplier_name=supplier.supplier_name,
-                    stage=json_value(supplier.stage), supplier_type=json_value(supplier.supplier_type))
+                    stage=json_value(supplier.stage), sub_category=supplier.sub_category)
     return redact_item(actor, supplier, data)
 
 
 def supplier_data(actor, supplier, *, with_items=True, with_followups=False):
     data = columns(supplier)
+    if supplier.supplier_type == SupplierType.OUTSOURCING:
+        data["lead_time_days"] = None
     data["qualification_status"] = qualification_status(supplier.qualification_expire_at)
     data["followup_overdue"] = bool(supplier.next_followup_at and supplier.next_followup_at < date.today()
                                     and json_value(supplier.stage) != "冻结停用")

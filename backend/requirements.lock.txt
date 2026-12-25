@@ -19,6 +19,7 @@ pydantic_core==2.41.5
 Pygments==2.21.0
 pytest==9.0.2
 python-dotenv==1.2.4
+python-multipart==0.0.22
 SQLAlchemy==2.0.48
 starlette==1.11.2
 typing-inspection==0.4.5

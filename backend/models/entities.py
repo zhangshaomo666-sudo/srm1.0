@@ -1,4 +1,4 @@
-"""Five SRM tables. No ORM deletion cascade or dependency on the CRM store."""
+"""SRM tables with no ORM deletion cascade or dependency on the CRM store."""
 
 from __future__ import annotations
 
@@ -60,6 +60,7 @@ class Supplier(Base):
     supplier_code: Mapped[str] = mapped_column(String(30), unique=True, index=True)
     supplier_name: Mapped[str] = mapped_column(String(200), index=True)
     supplier_type: Mapped[SupplierType] = mapped_column(enum_type(SupplierType, "supplier_type"), index=True)
+    sub_category: Mapped[str | None] = mapped_column(String(100))
     grade: Mapped[Grade] = mapped_column(enum_type(Grade, "supplier_grade"), index=True)
     stage: Mapped[Stage] = mapped_column(enum_type(Stage, "supplier_stage"), index=True)
     contact_name: Mapped[str] = mapped_column(String(100))
@@ -108,10 +109,26 @@ class SupplierItem(Base):
     moq: Mapped[int] = mapped_column(Integer, default=1)
     lead_time_days: Mapped[int | None] = mapped_column(Integer)
     unit_cost: Mapped[Decimal | None] = mapped_column(Numeric(16, 2))
+    completion_time_metric: Mapped[str | None] = mapped_column(String(200))
     status: Mapped[ItemStatus] = mapped_column(enum_type(ItemStatus, "item_status"), default=ItemStatus.NORMAL)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, onupdate=utc_now)
 
     supplier: Mapped[Supplier] = relationship(back_populates="items")
+
+
+class SupplierAttachment(Base):
+    __tablename__ = "supplier_attachments"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    supplier_id: Mapped[int] = mapped_column(ForeignKey("suppliers.id"), index=True)
+    storage_name: Mapped[str] = mapped_column(String(40), unique=True)
+    original_filename: Mapped[str] = mapped_column(String(255))
+    size_bytes: Mapped[int] = mapped_column(Integer)
+    content_type: Mapped[str] = mapped_column(String(100))
+    category: Mapped[str] = mapped_column(String(30))
+    uploaded_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    client_source: Mapped[ClientSource] = mapped_column(enum_type(ClientSource, "attachment_client_source"))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
 
 
 class SupplierFollowup(Base):
@@ -133,14 +150,28 @@ class SupplierFollowup(Base):
     operator: Mapped[User] = relationship()
 
 
+class DemoSwitchToken(Base):
+    __tablename__ = "demo_switch_tokens"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    target_user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    issued_by: Mapped[str] = mapped_column(String(30))
+    reason: Mapped[str] = mapped_column(String(300))
+    expires_at: Mapped[datetime] = mapped_column(DateTime)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+
+
 class AuditLog(Base):
     __tablename__ = "audit_logs"
     __table_args__ = (
-        CheckConstraint("target_type IN ('supplier', 'supplier_item', 'followup')", name="ck_audit_target_type"),
+        CheckConstraint("target_type IN ('supplier', 'supplier_item', 'followup', 'demo_switch_token')",
+                        name="ck_audit_target_type"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), index=True)
     client_source: Mapped[ClientSource] = mapped_column(enum_type(ClientSource, "audit_client_source"))
     action: Mapped[str] = mapped_column(String(60), index=True)
     target_type: Mapped[str] = mapped_column(String(30))
@@ -148,5 +179,6 @@ class AuditLog(Base):
     department_id: Mapped[str] = mapped_column(String(50), index=True)
     changes_json: Mapped[dict] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, index=True)
+    switch_token_id: Mapped[int | None] = mapped_column(ForeignKey("demo_switch_tokens.id"), index=True)
 
-    user: Mapped[User] = relationship()
+    user: Mapped[User | None] = relationship()

@@ -44,6 +44,8 @@ export function filterSuppliers(items, filters = {}) {
     if (keyword && ![row.supplier_name, row.supplier_code, row.contact_info]
       .some(value => typeof value === 'string' && value.toLocaleLowerCase('zh-CN').includes(keyword))) return false
     if (filters.supplier_type && row.supplier_type !== filters.supplier_type) return false
+    if (filters.sub_category && row.sub_category !== filters.sub_category) return false
+    if (filters.low_stock && !row.items?.some(item => item.status === '紧张预警')) return false
     if (filters.stage && row.stage !== filters.stage) return false
     if (filters.grade && row.grade !== filters.grade) return false
     if (filters.owner_id !== '' && filters.owner_id != null && String(row.owner_id) !== String(filters.owner_id)) return false

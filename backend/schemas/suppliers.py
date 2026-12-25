@@ -22,6 +22,8 @@ PositiveDays = Annotated[int, Field(strict=True, gt=0, le=36500)]
 Stock = Annotated[int, Field(strict=True, ge=0, le=9223372036854775807)]
 Money = Annotated[Decimal, Field(ge=0, max_digits=16, decimal_places=2, allow_inf_nan=False)]
 Name = Annotated[str, Field(min_length=1, max_length=200)]
+SubCategory = Annotated[str, Field(min_length=1, max_length=100)]
+CompletionMetric = Annotated[str, Field(max_length=200)]
 Sku = Annotated[str, Field(min_length=5, max_length=60, pattern=r"^SKU-[A-Z0-9][A-Z0-9-]*$")]
 
 
@@ -33,6 +35,7 @@ class SupplierCreate(WriteModel):
     supplier_code: Annotated[str, Field(pattern=r"^SUP-\d{4}-\d{4}$")] | None = None
     supplier_name: Name
     supplier_type: SupplierType
+    sub_category: SubCategory | None = None
     grade: Grade = Grade("待评估")
     stage: Stage = Stage("初次寻源")
     contact_name: Annotated[str, Field(min_length=1, max_length=100)]
@@ -67,6 +70,7 @@ class SupplierCreate(WriteModel):
 class SupplierUpdate(WriteModel):
     supplier_name: Name | None = None
     supplier_type: SupplierType | None = None
+    sub_category: SubCategory | None = None
     grade: Grade | None = None
     stage: Stage | None = None
     contact_name: Annotated[str, Field(min_length=1, max_length=100)] | None = None
@@ -135,6 +139,7 @@ class ItemCreate(WriteModel):
     moq: PositiveId = 1
     lead_time_days: PositiveDays | None = None
     unit_cost: Money | None = None
+    completion_time_metric: CompletionMetric | None = None
     status: ItemStatus = ItemStatus("正常供货")
 
 
@@ -146,6 +151,7 @@ class ItemUpdate(WriteModel):
     moq: PositiveId | None = None
     lead_time_days: PositiveDays | None = None
     unit_cost: Money | None = None
+    completion_time_metric: CompletionMetric | None = None
     status: ItemStatus | None = None
 
     @model_validator(mode="before")

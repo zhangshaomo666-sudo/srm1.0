@@ -5,10 +5,11 @@ export function createApi(employeeCode, signal) {
     Object.entries(params || {}).forEach(([key, value]) => {
       if (value !== '' && value !== null && value !== undefined) query.set(key, String(value))
     })
+    const form = payload instanceof FormData
     const response = await fetch(`/api${path}${query.size ? `?${query}` : ''}`, {
       method, signal,
-      headers: payload === undefined ? headers : { ...headers, 'Content-Type': 'application/json' },
-      body: payload === undefined ? undefined : JSON.stringify(payload),
+      headers: payload === undefined || form ? headers : { ...headers, 'Content-Type': 'application/json' },
+      body: form || payload === undefined ? payload : JSON.stringify(payload),
       cache: 'no-store',
     })
     if (!response.ok) {
@@ -18,6 +19,7 @@ export function createApi(employeeCode, signal) {
         supplier_name: '企业名称', contact_name: '联系人', contact_info: '联系方式',
         support_detail: '支持说明', sku_code: '物料编码', available_stock: '参考库存',
         moq: '起订数量', lead_time_days: '交期', unit_cost: '参考底价', owner_id: '负责人',
+        sub_category: '二级分类', completion_time_metric: '完成时间指标',
       }
       const statusMessages = { 401: '账号不可用，请重新选择', 403: '无操作权限', 404: '记录不存在或无法访问' }
       const message = statusMessages[response.status] || (Array.isArray(detail)
@@ -33,6 +35,7 @@ export function createApi(employeeCode, signal) {
     get: (path, params) => request('GET', path, params),
     post: (path, payload) => request('POST', path, null, payload),
     patch: (path, payload) => request('PATCH', path, null, payload),
+    download: (path, params) => request('GET', path, params, undefined, true),
     export: params => request('GET', '/suppliers/export', params, undefined, true),
   })
 }

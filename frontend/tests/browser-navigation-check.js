@@ -3,23 +3,14 @@ async (page) => {
   page.setDefaultTimeout(10000)
   const assert = (condition, message) => { if (!condition) throw new Error(message) }
   const button = name => page.getByRole('button', { name, exact: true })
-  const navButton = name => page.locator('.sidebar').getByRole('button', { name, exact: true })
+  const navButton = name => page.getByRole('navigation', { name: '供应商工作区' }).getByRole('button', { name, exact: true })
   const account = page.getByLabel('账号菜单', { exact: true })
   const originalAccount = await account.inputValue()
   const originalSize = page.viewportSize()
-  const originalCollapsed = await page.locator('.sidebar').evaluate(element => element.classList.contains('is-collapsed'))
-  const originalPreference = await page.evaluate(() => localStorage.getItem('srm-sidebar-collapsed'))
   const results = []
 
   async function closeDrawers() {
     while (await page.getByRole('dialog').count()) await button('关闭窗口').last().click()
-  }
-  async function expandSidebar() {
-    if (await button('展开侧边栏').count()) await button('展开侧边栏').click()
-  }
-  async function expandTree(name) {
-    await expandSidebar()
-    if (await navButton(name).getAttribute('aria-expanded') === 'false') await navButton(name).click()
   }
   async function switchUser(code) {
     await closeDrawers()
@@ -28,10 +19,9 @@ async (page) => {
       await account.selectOption(code)
       await response
     }
-    await expandSidebar()
     if (code !== 'EMP010') {
-      await expandTree('供应商名录')
-      await navButton('全部供应商').click()
+      await navButton('供应商名录').click()
+      await page.locator('.directory-filters').getByRole('button', { name: '重置', exact: true }).click()
       await page.waitForFunction(() => document.querySelector('.supplier-panel .table-wrap[aria-busy="false"]'))
     } else await page.getByRole('heading', { name: '审计日志', exact: true }).first().waitFor()
   }
@@ -68,18 +58,16 @@ async (page) => {
     await switchUser('EMP003')
     const suppliers = await readAll('/suppliers', 'EMP003')
     const inventory = await readAll('/suppliers/inventory', 'EMP003')
-    const totalBadge = () => navButton('全部供应商').locator('.nav-count')
-    const total = await totalBadge().innerText()
-    assert(Number(total.replaceAll(',', '')) === suppliers.length, 'Sidebar total differs from the authorized supplier scope')
-    assert(await page.locator('.group-heading').allTextContents().then(values => values.join('|')) === '工作台|供应资源|系统与合规', 'Sidebar group headings mismatch')
-    assert(await navButton('供应商名录').getAttribute('aria-expanded') === 'true', 'Supplier tree should start expanded')
-    await navButton('供应商名录').click()
-    assert(await navButton('全部供应商').count() === 0, 'Supplier tree did not collapse')
-    await navButton('供应商名录').click()
-    assert(await navButton('全部供应商').count() === 1, 'Supplier tree did not reopen')
-    assert(await navButton('状态视图').count() === 0, 'Removed stage tree remained in navigation')
-    assert(await page.locator('.category-tabs, .quick-filter-bar, [aria-label="资质筛选"]').count() === 0, 'Duplicate directory navigation remained')
-    results.push('three navigation groups and collapsible supplier tree')
+    assert(await page.locator('.sidebar').getByRole('button').count() === 1, 'Sidebar has more than one business module')
+    assert(await page.getByRole('button', { name: '供应商管理', exact: true }).isVisible(), 'Module entry missing')
+    assert(await page.getByRole('img', { name: 'TsingWin', exact: true }).isVisible(), 'Official logo missing')
+    await navButton('预警总览').click()
+    assert(await page.getByRole('region', { name: '待处理事项' }).getByRole('heading').count() === 3, 'Alert overview missing groups')
+    const overdueLink = page.locator('.alert-panel').filter({ has: page.getByRole('heading', { name: /^逾期跟进/ }) })
+    await overdueLink.getByRole('button', { name: '查看全部' }).click()
+    assert(await page.getByLabel('逾期跟进', { exact: true }).isChecked(), 'Alert link did not select the right filter')
+    await checkDirectory(suppliers.filter(row => row.followup_overdue), 'Overdue overview link')
+    results.push('one sidebar module and workspace overview, directory, inventory, warnings and audit tabs')
 
     await navButton('供应总览').click()
     const stageBars = page.getByRole('list', { name: '供应商按合作阶段分布' })
@@ -112,61 +100,38 @@ async (page) => {
     await page.getByLabel('合作阶段', { exact: true }).waitFor()
     assert(await page.getByLabel('合作阶段', { exact: true }).inputValue() === stage, 'Stage bar click did not select its stage')
     await checkDirectory(suppliers.filter(row => row.stage === stage), 'Stage bar click')
-    assert(await navButton('全部供应商').getAttribute('aria-current') === 'page', 'Stage filter should remain in the all-suppliers scope')
-    assert((await page.locator('.breadcrumbs').innerText()).replace(/\s+/g, '') === '供应资源/供应商名录/全部供应商', 'Directory breadcrumb should use slash separators')
+    assert(await navButton('供应商名录').getAttribute('aria-current') === 'page', 'Stage filter should remain in the all-suppliers scope')
+    assert((await page.locator('.breadcrumbs').innerText()).replace(/\s+/g, '') === '供应商管理/供应商名录', 'Directory breadcrumb should use slash separators')
     results.push('separate overview/directory and KPI navigation')
     results.push('separated stage labels and counts, bar navigation, white KPI defaults and slash breadcrumbs')
 
-    async function checkScopeContext(label, breadcrumb, badges) {
-      assert(await navButton(label).getAttribute('aria-current') === 'page', `${label}: secondary filters displaced active navigation`)
-      assert(await page.locator('.breadcrumbs').innerText() === breadcrumb, `${label}: secondary filters displaced the breadcrumb`)
-      assert(await page.locator('.sidebar .nav-count').allTextContents().then(values => values.join('|')) === badges, `${label}: secondary filters changed scope badges`)
-    }
-    async function checkReset(label, scopedRows, breadcrumb, badges) {
-      await page.locator('.directory-filters').getByRole('button', { name: '重置', exact: true }).click()
-      await checkDirectory(scopedRows, `${label}: reset`)
-      for (const field of ['搜索供应商', '合作阶段', '供应商等级', '采购负责人']) {
-        assert(await page.getByLabel(field, { exact: true }).inputValue() === '', `${label}: reset left ${field}`)
-      }
-      assert(!(await page.getByLabel('需支持', { exact: true }).isChecked()), `${label}: reset left support filter`)
-      await checkScopeContext(label, breadcrumb, badges)
-    }
-    async function exerciseScope(label, scopedRows) {
-      await navButton(label).click()
-      await checkDirectory(scopedRows, label)
-      assert(scopedRows.length > 0, `${label}: fixture scope is empty`)
-      const breadcrumb = await page.locator('.breadcrumbs').innerText()
-      const badges = (await page.locator('.sidebar .nav-count').allTextContents()).join('|')
-      const sample = scopedRows[0]
-      await page.getByLabel('合作阶段', { exact: true }).selectOption(sample.stage)
-      await checkDirectory(scopedRows.filter(row => row.stage === sample.stage), `${label}: stage intersection`)
-      await checkScopeContext(label, breadcrumb, badges)
-      await page.getByLabel('供应商等级', { exact: true }).selectOption(sample.grade)
-      await checkDirectory(scopedRows.filter(row => row.stage === sample.stage && row.grade === sample.grade), `${label}: stage/grade intersection`)
-      await page.getByLabel('采购负责人', { exact: true }).selectOption(String(sample.owner_id))
-      await checkDirectory(scopedRows.filter(row => row.stage === sample.stage && row.grade === sample.grade && row.owner_id === sample.owner_id), `${label}: owner intersection`)
-      await page.getByLabel('搜索供应商', { exact: true }).fill(sample.supplier_code)
-      await checkDirectory([sample], `${label}: keyword intersection`)
-      await checkScopeContext(label, breadcrumb, badges)
-      await checkReset(label, scopedRows, breadcrumb, badges)
-      await page.getByLabel('需支持', { exact: true }).check()
-      await checkDirectory(scopedRows.filter(row => row.need_support), `${label}: support intersection`)
-      await checkScopeContext(label, breadcrumb, badges)
-      await checkReset(label, scopedRows, breadcrumb, badges)
-    }
+    const reset = page.locator('.directory-filters').getByRole('button', { name: '重置', exact: true })
     for (const type of ['原材料', '代工生产', '物流仓储', '耗材辅料', '服务外包']) {
-      await exerciseScope(type, suppliers.filter(row => row.supplier_type === type))
-      assert((await page.locator('.breadcrumbs').innerText()).includes(type), `${type}: breadcrumb missing category`)
-      assert(await totalBadge().innerText() === total, 'Global sidebar total changed with category filtering')
+      await reset.click()
+      await page.getByLabel('供应类别', { exact: true }).selectOption(type)
+      const scoped = suppliers.filter(row => row.supplier_type === type)
+      await checkDirectory(scoped, type)
+      const sample = scoped[0]
+      await page.getByLabel('合作阶段', { exact: true }).selectOption(sample.stage)
+      await page.getByLabel('供应商等级', { exact: true }).selectOption(sample.grade)
+      await page.getByLabel('采购负责人', { exact: true }).selectOption(String(sample.owner_id))
+      await page.getByLabel('搜索供应商', { exact: true }).fill(sample.supplier_code)
+      await checkDirectory([sample], type + ' intersected conditions')
+      assert(await navButton('供应商名录').getAttribute('aria-current') === 'page', 'Local filters displaced directory view')
     }
-    results.push('five category scopes with immediate keyword/stage/grade/owner/support intersection and scope-preserving reset')
-
+    await reset.click()
+    await page.getByLabel('资质状态', { exact: true }).selectOption('alert')
     const qualification = suppliers.filter(row => ['expired', 'expiring'].includes(row.qualification_status))
-    await exerciseScope('资质预警', qualification)
-    assert(Number((await navButton('资质预警').locator('.nav-count').innerText()).replaceAll(',', '')) === qualification.length, 'Qualification badge mismatch')
-    await exerciseScope('逾期跟进', suppliers.filter(row => row.followup_overdue))
-    await exerciseScope('全部供应商', suppliers)
-    results.push('qualification union and overdue scopes preserve navigation, breadcrumbs and badge counts through secondary filters')
+    await checkDirectory(qualification, 'Qualification warning')
+    await page.getByLabel('逾期跟进', { exact: true }).check()
+    await page.getByLabel('需支持', { exact: true }).check()
+    await checkDirectory(qualification.filter(row => row.followup_overdue && row.need_support), 'Intersected alerts')
+    await reset.click()
+    await page.getByLabel('低库存预警', { exact: true }).check()
+    await checkDirectory(suppliers.filter(row => row.items.some(item => item.status === '紧张预警')), 'Low stock supplier filter')
+    await reset.click()
+    await checkDirectory(suppliers, 'Reset clears all directory filters')
+    results.push('category, stage, grade, owner, keyword, qualification, overdue, support and low stock filters')
 
     await navButton('供货与库存台账').click()
     await page.waitForFunction(() => document.querySelector('.ledger-panel .table-wrap[aria-busy="false"]'))
@@ -180,19 +145,13 @@ async (page) => {
     assert(ledgerGeometry.numeric.length > 0 && ledgerGeometry.numeric.every(value => value.align === 'right' && value.variant.includes('tabular-nums')), 'Ledger numeric columns must align right and use tabular figures')
     assert(await page.locator('.ledger-table').getByRole('columnheader', { name: '采购底价', exact: true }).count() === 1, 'Procurement inventory cost missing')
     assert(await page.locator('.supplier-table, .dashboard-charts').count() === 0, 'Inventory view is mixed with other views')
-    await navButton('低库存预警').click()
+    await page.getByLabel('低库存预警', { exact: true }).check()
     const tight = inventory.filter(row => row.status === '紧张预警')
     await checkInventoryCount(tight, 'Low inventory shortcut')
-    assert(await page.getByLabel('仅看紧张').count() === 0 && await page.getByLabel('清除库存紧张筛选').count() === 0, 'Duplicate inventory navigation remained')
     assert(await page.locator('.ledger-table tbody tr').count() === await page.locator('.ledger-status.is-warning').count(), 'Normal stock escaped the warning filter')
-    assert(Number((await navButton('低库存预警').locator('.nav-count').innerText()).replaceAll(',', '')) === tight.length, 'Low inventory badge mismatch')
     await page.getByLabel('搜索库存').fill(tight[0].sku_code)
     await checkInventoryCount(tight.filter(row => [row.sku_code, row.item_name, row.spec, row.supplier_name, row.supplier_code].some(value => typeof value === 'string' && value.toLowerCase().includes(tight[0].sku_code.toLowerCase()))), 'Low-stock SKU intersection')
     await page.locator('.ledger-filters').getByRole('button', { name: '重置', exact: true }).click()
-    await checkInventoryCount(tight, 'Low-stock scope-preserving reset')
-    assert(await navButton('低库存预警').getAttribute('aria-current') === 'page', 'Inventory reset displaced the low-stock scope')
-    assert((await page.locator('.breadcrumbs').innerText()).includes('低库存预警'), 'Inventory reset displaced the low-stock breadcrumb')
-    await navButton('供货与库存台账').click()
     await checkInventoryCount(inventory, 'Full inventory scope')
     await page.getByLabel('搜索库存').fill('SKU-A100')
     const skuInventory = inventory.filter(row => [row.sku_code, row.item_name, row.spec, row.supplier_name, row.supplier_code].some(value => typeof value === 'string' && value.toLowerCase().includes('sku-a100')))
@@ -223,43 +182,24 @@ async (page) => {
     await page.getByLabel('库存每页条数').selectOption('100')
     await checkInventoryCount(salesInventory, 'Sales inventory')
     assert(await page.locator('.ledger-table').getByRole('columnheader', { name: '采购底价', exact: true }).count() === 0, 'Sales inventory exposes cost column')
-    for (const header of ['可用库存', '起订量', '交期天数']) assert(await page.locator('.ledger-table').getByRole('columnheader', { name: header, exact: true }).count() === 1, `Sales inventory missing ${header}`)
+    for (const header of ['可用库存', '起订量', '交付时效']) assert(await page.locator('.ledger-table').getByRole('columnheader', { name: header, exact: true }).count() === 1, `Sales inventory missing ${header}`)
     assert(await button('新建').count() === 0 && await button('导出').count() === 0 && await navButton('审计日志').count() === 0, 'Sales action or audit scope widened')
     await page.getByLabel('搜索库存').fill('SKU-A100')
     await checkInventoryCount(salesInventory.filter(row => [row.sku_code, row.item_name, row.spec, row.supplier_name, row.supplier_code].some(value => typeof value === 'string' && value.toLowerCase().includes('sku-a100'))), 'Sales SKU search')
     results.push('procurement/sales inventory scope and cost masking')
 
-    await page.setViewportSize({ width: 1280, height: 420 })
-    await page.locator('.main-nav').evaluate(nav => { nav.scrollTop = nav.scrollHeight })
-    const collapse = button('收起侧边栏')
-    const footerAtBottom = await collapse.evaluate(element => {
-      const rect = element.getBoundingClientRect()
-      return rect.top >= 0 && rect.bottom <= innerHeight && innerHeight - rect.bottom <= 12
-    })
-    assert(footerAtBottom, 'Collapse button must stay visible at the viewport bottom when sidebar navigation scrolls')
-    await collapse.click()
-    await page.setViewportSize({ width: 1600, height: 1100 })
-    assert(await page.locator('.sidebar').evaluate(element => element.getBoundingClientRect().width) === 60, 'Collapsed sidebar must be 60px')
-    assert((await navButton('低库存预警').getAttribute('title')).startsWith('低库存预警'), 'Collapsed warning tooltip missing')
-    await navButton('供应商名录').click()
-    await page.getByRole('menu', { name: '供应商名录', exact: true }).waitFor()
-    await page.getByRole('menuitem', { name: '原材料', exact: true }).click()
-    assert(await page.getByRole('menu').count() === 0, 'Collapsed flyout did not dismiss after navigation')
-    assert((await page.locator('.breadcrumbs').innerText()).includes('原材料'), 'Collapsed flyout did not navigate')
-    await button('展开侧边栏').click()
-    const expandedWidth = await page.locator('.sidebar').evaluate(element => element.getBoundingClientRect().width)
-    assert(expandedWidth >= 228 && expandedWidth <= 240, 'Expanded sidebar width mismatch')
+    for (const width of [1280, 1366, 390]) {
+      await page.setViewportSize({ width, height: 780 })
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 2), 'Workspace overflow at ' + width)
+    }
     await switchUser('EMP010')
-    assert(await navButton('全部供应商').count() === 0 && await navButton('供货与库存台账').count() === 0, 'Administrator business navigation exposed')
+    assert(await navButton('供应商名录').count() === 0 && await navButton('供货与库存台账').count() === 0, 'Administrator business navigation exposed')
     assert(await navButton('审计日志').count() === 1, 'Administrator audit navigation missing')
-    results.push('60px collapse, tooltip, flyout, restore and audit-only administrator')
+    results.push('responsive workspace and audit-only administrator')
     return { passed: results, scopedCounts: { procurementSuppliers: suppliers.length, salesSuppliers: salesSuppliers.length, procurementInventory: inventory.length, salesInventory: salesInventory.length, qualification: qualification.length, lowStock: tight.length } }
   } finally {
     await closeDrawers()
     if (originalSize) await page.setViewportSize(originalSize)
     await switchUser(originalAccount)
-    const nowCollapsed = await page.locator('.sidebar').evaluate(element => element.classList.contains('is-collapsed'))
-    if (nowCollapsed !== originalCollapsed) await button(originalCollapsed ? '收起侧边栏' : '展开侧边栏').click()
-    await page.evaluate(value => value === null ? localStorage.removeItem('srm-sidebar-collapsed') : localStorage.setItem('srm-sidebar-collapsed', value), originalPreference)
   }
 }

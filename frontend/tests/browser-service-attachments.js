@@ -1,0 +1,150 @@
+// Writes only to the disposable browser fixture server.
+async (page) => {
+  page.setDefaultTimeout(12000)
+  const assert = (condition, message) => { if (!condition) throw new Error(message) }
+  const account = page.getByLabel('账号菜单')
+  const headers = code => ({ 'X-User-Id': code, 'X-Client-Source': 'web' })
+  const guard = await page.request.get(new URL('/api/users', page.url()).href, { headers: headers('EMP003') })
+  assert(guard.headers()['x-srm-test-database'] === 'ephemeral', 'Disposable database required')
+  const work = page.getByRole('navigation', { name: '供应商工作区' })
+  const tab = name => work.getByRole('button', { name, exact: true })
+  if (await page.getByRole('button', { name: '关闭窗口', exact: true }).count()) {
+    await page.getByRole('button', { name: '关闭窗口', exact: true }).last().click()
+  }
+  await account.selectOption('EMP003')
+  await tab('供应商名录').click()
+  await page.getByRole('button', { name: '新建', exact: true }).click()
+  const form = page.getByRole('dialog', { name: '新建供应商' })
+  const supplierName = '验收峤川合规咨询' + Date.now()
+  const category = '合同交付控制 ' + Date.now()
+  await form.getByLabel('供应商名称').fill(supplierName)
+  const categoryPicker = form.getByLabel('供应类别')
+  const subCategory = form.getByRole('combobox', { name: '二级分类', exact: true })
+  await categoryPicker.selectOption('服务外包')
+  await subCategory.waitFor()
+  assert((await subCategory.locator('option').allTextContents()).join('|') ===
+    '请选择二级分类|法务外包|财务外包|IT外包|人力资源外包|咨询服务|自定义填写…', 'Service subcategory choices missing')
+  await subCategory.selectOption('法务外包')
+  await categoryPicker.selectOption('原材料')
+  await subCategory.waitFor({ state: 'hidden' })
+  await categoryPicker.selectOption('服务外包')
+  assert(await subCategory.inputValue() === '', 'Previous service subcategory was retained')
+  await subCategory.selectOption({ label: '自定义填写…' })
+  await form.getByLabel('自定义二级分类', { exact: true }).fill(category)
+  await form.getByLabel('联系人').fill('罗岚')
+  await form.getByLabel('联系方式').fill('srm-ui-' + Date.now() + '@example.invalid')
+  await form.getByLabel('采购负责人').selectOption('4')
+  await form.getByLabel('需要内部支持').check()
+  await form.getByLabel('支持事项').fill('复核资质证明')
+  await form.getByLabel('支持人员').selectOption('6')
+  const certificate = { name: '资格证明.pdf', mimeType: 'application/pdf', buffer: Buffer.from('%PDF-1.4\nSRM acceptance fixture') }
+  await form.getByLabel('选择附件').setInputFiles([certificate, { name: '不允许.exe', mimeType: 'application/octet-stream', buffer: Buffer.from('fixture') }])
+  const succeeded = page.waitForResponse(response => response.url().endsWith('/api/suppliers')
+    && response.request().method() === 'POST' && response.status() === 201)
+  await form.getByRole('button', { name: '保存档案', exact: true }).click()
+  const supplier = await (await succeeded).json()
+  const drawer = page.getByRole('dialog', { name: '供应商详情' })
+  const partialWarning = drawer.getByText('供应商档案已创建，但附件上传失败，请进入详情补传', { exact: true })
+  await partialWarning.waitFor()
+  await drawer.getByRole('tabpanel', { name: '附件' }).getByText(certificate.name).waitFor()
+  assert(await drawer.getByText('不允许.exe', { exact: true }).count() === 0, 'Invalid attachment was stored')
+  const listing = new URL('/api/suppliers', page.url())
+  listing.searchParams.set('keyword', supplierName)
+  const matches = await (await page.request.get(listing.href, { headers: headers('EMP003') })).json()
+  assert(matches.total === 1 && matches.items[0].id === supplier.id, 'Partial upload duplicated the supplier')
+
+  await drawer.getByLabel('附件分类').selectOption('营业执照')
+  await drawer.getByLabel('选择附件').setInputFiles({ ...certificate, name: '营业执照.pdf' })
+  await drawer.getByRole('button', { name: '上传附件', exact: true }).click()
+  const supplement = drawer.locator('.attached-files li').filter({ hasText: '营业执照.pdf' })
+  await supplement.waitFor()
+  await partialWarning.waitFor({ state: 'hidden' })
+  const downloaded = page.waitForEvent('download')
+  await supplement.getByRole('button', { name: '下载' }).click()
+  const attachment = await downloaded
+  assert(attachment.suggestedFilename() === '营业执照.pdf', 'Downloaded filename does not match')
+  const attachments = await (await page.request.get(new URL('/api/suppliers/' + supplier.id + '/attachments', page.url()).href,
+    { headers: headers('EMP003') })).json()
+  const downloadPath = '/api/suppliers/' + supplier.id + '/attachments/' + attachments.items[0].id + '/download'
+  for (const [user, status] of [['EMP006', 200], ['EMP008', 403], ['EMP009', 401], ['EMP010', 403]]) {
+    const denied = await page.request.get(new URL(downloadPath, page.url()).href, { headers: headers(user) })
+    assert(denied.status() === status, user + ' attachment permission mismatch')
+  }
+
+  const sku = 'SKU-SERVICE-' + Date.now()
+  const metric = '= 自定义复核节奏：收件后四小时交付'
+  await drawer.getByRole('tab', { name: '服务目录' }).click()
+  await drawer.getByRole('button', { name: '新增服务' }).click()
+  await drawer.getByLabel('服务编码').fill(sku)
+  await drawer.getByLabel('服务名称').fill('合同复核服务')
+  assert(await drawer.getByLabel('专项交期', { exact: true }).count() === 0, 'Service form still allows numerical lead time')
+  assert(await drawer.getByRole('columnheader', { name: '完成时间指标', exact: true }).count() === 1, 'Service timing heading missing')
+  assert(await drawer.getByRole('columnheader', { name: '专项交期', exact: true }).count() === 0, 'Service directory has a numeric timing column')
+  await drawer.getByLabel('完成时间指标').fill(metric)
+  await drawer.getByRole('button', { name: '保存服务' }).click()
+  const item = drawer.getByRole('row').filter({ hasText: sku })
+  await item.getByText(metric, { exact: true }).waitFor()
+  const revisedMetric = '@ 自定义完成标准：复核结束后提交书面结论'
+  await item.getByRole('button', { name: '编辑', exact: true }).click()
+  await drawer.getByLabel('完成时间指标').fill(revisedMetric)
+  await drawer.getByRole('button', { name: '保存服务' }).click()
+  await item.getByText(revisedMetric, { exact: true }).waitFor()
+  await drawer.getByRole('button', { name: '编辑档案', exact: true }).click()
+  const editForm = page.getByRole('dialog', { name: '编辑供应商' })
+  const revisedCategory = '=' + category + '复核'
+  await editForm.getByLabel('自定义二级分类', { exact: true }).fill(revisedCategory)
+  await editForm.getByLabel('需要内部支持').uncheck()
+  await editForm.getByRole('button', { name: '保存档案', exact: true }).click()
+  await editForm.waitFor({ state: 'hidden' })
+  await drawer.locator('.supplier-hero').getByText(revisedCategory, { exact: true }).waitFor()
+  const revoked = await page.request.get(new URL(downloadPath, page.url()).href, { headers: headers('EMP006') })
+  assert(revoked.status() === 404, 'Support can download after the case was closed')
+  await drawer.getByRole('button', { name: '关闭窗口', exact: true }).click()
+  await page.getByLabel('供应类别', { exact: true }).selectOption('服务外包')
+  await page.getByLabel('二级分类', { exact: true }).selectOption(revisedCategory)
+  const serviceRow = page.getByRole('row').filter({ hasText: supplierName })
+  await serviceRow.getByText(revisedCategory, { exact: true }).waitFor()
+  assert((await serviceRow.innerText()).includes('项服务'), 'Service count uses material terminology')
+
+  await tab('供货与库存台账').click()
+  await page.getByLabel('搜索库存').fill(sku)
+  const ledgerRow = page.getByRole('row').filter({ hasText: sku })
+  await ledgerRow.getByText(revisedMetric, { exact: true }).waitFor()
+  assert((await ledgerRow.locator('.timing-label').innerText()) === '完成时间指标', 'Ledger service timing tag missing')
+  const csvDownload = page.waitForEvent('download')
+  await page.getByRole('button', { name: '导出库存 CSV' }).click()
+  const stream = await (await csvDownload).createReadStream()
+  const chunks = []
+  for await (const chunk of stream) chunks.push(chunk)
+  const csv = Buffer.concat(chunks).toString('utf8')
+  assert(csv.includes('lead_time_days,completion_time_metric') && csv.includes("'" + revisedMetric), 'Inventory CSV did not escape completion metric')
+  await tab('审计日志').click()
+  const audit = page.getByRole('row').filter({ has: page.getByRole('cell', { name: '上传附件', exact: true }) }).first()
+  await audit.getByRole('button', { name: '展开', exact: true }).click()
+  await page.locator('.audit-diff').getByText('营业执照.pdf', { exact: true }).waitFor()
+  await page.locator('.audit-diff').getByText('文件名', { exact: true }).waitFor()
+
+  await tab('供应商名录').click()
+  await page.locator('.directory-filters').getByRole('button', { name: '重置', exact: true }).click()
+  for (const [type, tabName, entity, code, timing, cost] of [
+    ['原材料', '供货目录', '物料', '物料编码', '专项交期', '采购底价'],
+    ['耗材辅料', '供货目录', '物料', '物料编码', '专项交期', '采购底价'],
+    ['代工生产', '产品与产能', '产品', '产品编码', '交付周期', '加工/采购底价'],
+    ['物流仓储', '服务与路线', '服务', '服务/路线编码', '参考时效', '协议底价'],
+  ]) {
+    await page.getByLabel('供应类别', { exact: true }).selectOption(type)
+    const row = page.locator('.supplier-table tbody tr').first()
+    await row.getByText(type, { exact: true }).waitFor()
+    assert((await row.innerText()).includes('项' + entity), type + ' count uses the wrong wording')
+    await row.getByRole('button', { name: '详情', exact: true }).click()
+    await drawer.getByRole('tab', { name: tabName }).click()
+    await drawer.getByRole('columnheader', { name: cost, exact: true }).waitFor()
+    await drawer.getByRole('button', { name: '新增' + entity, exact: true }).click()
+    await drawer.getByLabel(code, { exact: false }).waitFor()
+    await drawer.getByLabel(timing, { exact: true }).waitFor()
+    assert(await drawer.getByLabel('完成时间指标', { exact: true }).count() === 0, type + ' can edit service timing')
+    assert(await drawer.getByRole('columnheader', { name: '完成时间指标', exact: true }).count() === 0, type + ' shows service timing')
+    await drawer.getByRole('button', { name: '关闭窗口', exact: true }).click()
+  }
+  return { passed: ['partial upload preserves master record', 'supplement, download permissions and support closure', 'service timing replaces numeric lead time', 'subcategory select, custom create/edit and filtering', 'CSV formula protection', 'attachment audit diff', 'category-specific directory text'] }
+}

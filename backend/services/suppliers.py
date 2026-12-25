@@ -13,7 +13,7 @@ from backend.core.rbac import (
     CATALOG_ROLES, EDITORS, LEADERS, MANAGERS, can_view, deny, require_edit,
     require_followup, require_role, require_stage, sensitive_visible, supplier_scope,
 )
-from backend.models import Grade, ItemStatus, Role, Stage, Supplier, SupplierFollowup, SupplierItem, User
+from backend.models import Grade, ItemStatus, Role, Stage, Supplier, SupplierFollowup, SupplierItem, SupplierType, User
 from backend.services.audit import audit
 from backend.services.serialization import columns, item_data, json_value, qualification_status, supplier_data
 
@@ -30,7 +30,7 @@ def get_supplier(session, actor, supplier_id):
 
 def filtered_query(actor, filters):
     stmt = select(Supplier).where(supplier_scope(actor))
-    for key in ("supplier_type", "stage", "grade", "owner_id", "need_support"):
+    for key in ("supplier_type", "sub_category", "stage", "grade", "owner_id", "need_support"):
         if filters.get(key) is not None:
             # Catalog readers cannot infer hidden ownership/support via filters.
             if actor.user.role in CATALOG_ROLES and key in {"owner_id", "need_support"}:
@@ -59,6 +59,8 @@ def filtered_query(actor, filters):
             "missing": expiry.is_(None),
         }
         stmt = stmt.where(conditions[status])
+    if filters.get("low_stock"):
+        stmt = stmt.where(Supplier.items.any(SupplierItem.status == ItemStatus.TIGHT))
     return stmt
 
 
@@ -71,17 +73,26 @@ def list_suppliers(session, actor, filters, page, page_size):
             "page": page, "page_size": page_size}
 
 
-def inventory(session, actor, sku, keyword, only_qualified, page, page_size):
+def inventory_query(actor, sku=None, keyword=None, only_qualified=False, low_stock=False):
     stmt = select(SupplierItem, Supplier).join(Supplier, SupplierItem.supplier_id == Supplier.id).where(supplier_scope(actor))
     if sku:
         stmt = stmt.where(SupplierItem.sku_code == sku)
     if keyword:
-        stmt = stmt.where(or_(SupplierItem.item_name.contains(keyword, autoescape=True),
-                              SupplierItem.sku_code.contains(keyword, autoescape=True)))
+        stmt = stmt.where(or_(*(column.contains(keyword, autoescape=True) for column in (
+            SupplierItem.item_name, SupplierItem.sku_code, SupplierItem.spec,
+            Supplier.supplier_name, Supplier.supplier_code,
+        ))))
     if only_qualified:
         stmt = stmt.where(Supplier.stage == Stage.QUALIFIED, SupplierItem.status != ItemStatus.PAUSED)
+    if low_stock:
+        stmt = stmt.where(SupplierItem.status == ItemStatus.TIGHT)
+    return stmt.order_by(SupplierItem.id)
+
+
+def inventory(session, actor, sku, keyword, only_qualified, page, page_size, low_stock=False):
+    stmt = inventory_query(actor, sku, keyword, only_qualified, low_stock)
     total = session.scalar(select(func.count()).select_from(stmt.subquery()))
-    rows = session.execute(stmt.order_by(SupplierItem.id).offset((page - 1) * page_size).limit(page_size)).all()
+    rows = session.execute(stmt.offset((page - 1) * page_size).limit(page_size)).all()
     return {"items": [item_data(actor, supplier, item, inventory=True) for item, supplier in rows],
             "total": total, "page": page, "page_size": page_size}
 
@@ -193,9 +204,12 @@ def validate_support(session, values):
 def create_supplier(session, actor, payload):
     require_role(actor, EDITORS)
     data = payload.model_dump()
+    if actor.user.role == Role.BUYER and (data["owner_id"] is not None or data["collaborator_ids"]):
+        deny("采购专员建档时由系统设为本人负责，不可指定负责人或协作人")
     owner_id = data.pop("owner_id") or actor.user.id
     owner = validate_owner(session, actor, owner_id, data["collaborator_ids"])
     validate_support(session, data)
+    validate_sub_category(data["supplier_type"], data["sub_category"])
     check_duplicate_write(session, data["supplier_name"], data["contact_info"])
     if data["supplier_code"] is None:
         prefix = f"SUP-{date.today().year}-"
@@ -221,6 +235,10 @@ def update_supplier(session, actor, supplier_id, payload):
         require_stage(actor, row, data["stage"])
     if "supplier_name" in data or "contact_info" in data:
         check_duplicate_write(session, data.get("supplier_name"), data.get("contact_info"), row.id)
+    supplier_type = data.get("supplier_type", row.supplier_type)
+    if supplier_type != SupplierType.OUTSOURCING and "supplier_type" in data:
+        data.setdefault("sub_category", None)
+    validate_sub_category(supplier_type, data.get("sub_category", row.sub_category))
     validate_support(session, {**columns(row), **data})
     before = columns(row)
     for key, value in data.items():
@@ -228,6 +246,11 @@ def update_supplier(session, actor, supplier_id, payload):
     session.flush()
     audit(session, actor, "update", row, row, before)
     return supplier_data(actor, row)
+
+
+def validate_sub_category(supplier_type, sub_category):
+    if sub_category is not None and supplier_type != SupplierType.OUTSOURCING:
+        raise HTTPException(422, "仅服务外包可设置二级分类")
 
 
 def change_stage(session, actor, supplier_id, payload):
@@ -279,7 +302,9 @@ def create_item(session, actor, supplier_id, payload):
     require_role(actor, EDITORS)
     supplier = get_supplier(session, actor, supplier_id)
     require_edit(actor, supplier)
-    row = SupplierItem(**payload.model_dump(), supplier_id=supplier.id)
+    data = payload.model_dump()
+    validate_item_timing(supplier, data)
+    row = SupplierItem(**data, supplier_id=supplier.id)
     session.add(row)
     session.flush()
     audit(session, actor, "create_item", row, supplier)
@@ -293,9 +318,19 @@ def update_item(session, actor, supplier_id, item_id, payload):
     item = session.scalar(select(SupplierItem).where(SupplierItem.id == item_id, SupplierItem.supplier_id == supplier.id))
     if item is None:
         raise HTTPException(404, "供货目录不存在")
+    data = payload.model_dump(exclude_unset=True)
+    validate_item_timing(supplier, data)
     before = columns(item)
-    for key, value in payload.model_dump(exclude_unset=True).items():
+    for key, value in data.items():
         setattr(item, key, value)
     session.flush()
     audit(session, actor, "update_item", item, supplier, before)
     return item_data(actor, supplier, item)
+
+
+def validate_item_timing(supplier, data):
+    if supplier.supplier_type == SupplierType.OUTSOURCING:
+        if data.get("lead_time_days") is not None:
+            raise HTTPException(422, "服务外包请填写完成时间指标")
+    elif data.get("completion_time_metric") is not None:
+        raise HTTPException(422, "仅服务外包可设置完成时间指标")

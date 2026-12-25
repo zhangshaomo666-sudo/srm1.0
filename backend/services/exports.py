@@ -4,12 +4,10 @@ import csv
 import io
 import re
 
-from sqlalchemy.orm import selectinload
-
 from backend.core.rbac import LEADERS, require_role
 from backend.models import Role, Supplier
-from backend.services.serialization import supplier_data
-from backend.services.suppliers import filtered_query
+from backend.services.serialization import item_data, supplier_data
+from backend.services.suppliers import filtered_query, inventory_query
 
 
 def safe_cell(value):
@@ -21,17 +19,28 @@ def safe_cell(value):
     return text
 
 
-def export_csv(session, actor, filters):
-    require_role(actor, LEADERS | {Role.DEPARTMENT_MANAGER})
-    rows = session.scalars(filtered_query(actor, filters).options(selectinload(Supplier.items)).order_by(Supplier.id)).all()
-    fieldnames = ["id", "supplier_code", "supplier_name", "supplier_type", "grade", "stage", "contact_name",
-                  "contact_info", "owner_id", "source_channel", "lead_time_days", "payment_terms",
-                  "estimated_annual_amount", "qualification_expire_at", "qualification_status", "need_support",
-                  "support_detail", "last_followup_at", "next_followup_at", "remark"]
+def encode_csv(fieldnames, rows):
     output = io.StringIO(newline="")
     writer = csv.DictWriter(output, fieldnames=fieldnames)
     writer.writeheader()
-    for row in rows:
-        data = supplier_data(actor, row, with_items=False)
+    for data in rows:
         writer.writerow({key: safe_cell(data.get(key)) for key in fieldnames})
     return output.getvalue().encode("utf-8-sig")
+
+
+def export_csv(session, actor, filters):
+    require_role(actor, LEADERS | {Role.DEPARTMENT_MANAGER})
+    rows = session.scalars(filtered_query(actor, filters).order_by(Supplier.id))
+    fieldnames = ["id", "supplier_code", "supplier_name", "supplier_type", "sub_category", "grade", "stage",
+                  "contact_name", "contact_info", "owner_id", "source_channel", "lead_time_days", "payment_terms",
+                  "estimated_annual_amount", "qualification_expire_at", "qualification_status", "need_support",
+                  "support_detail", "last_followup_at", "next_followup_at", "remark"]
+    return encode_csv(fieldnames, (supplier_data(actor, row, with_items=False) for row in rows))
+
+
+def export_inventory_csv(session, actor, keyword, low_stock):
+    require_role(actor, LEADERS | {Role.DEPARTMENT_MANAGER})
+    rows = session.execute(inventory_query(actor, keyword=keyword, low_stock=low_stock))
+    fieldnames = ["supplier_code", "supplier_name", "supplier_type", "sub_category", "sku_code", "item_name",
+                  "spec", "available_stock", "moq", "lead_time_days", "completion_time_metric", "unit_cost", "status"]
+    return encode_csv(fieldnames, (item_data(actor, supplier, item, inventory=True) for item, supplier in rows))

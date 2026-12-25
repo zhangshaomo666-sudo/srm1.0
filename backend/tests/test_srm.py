@@ -13,18 +13,20 @@ import json
 import re
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from sqlalchemy import event, func, select
 from sqlalchemy.exc import IntegrityError
 
 from backend.core.config import BACKEND_DIR, Settings
-from backend.main import create_app
-from backend.models import AuditLog, Supplier, SupplierFollowup, SupplierItem, User
-from backend.seed_data import seed_database
+from backend.core.database import create_tables
+from backend.app import create_app
+from backend.models import AuditLog, Role, Supplier, SupplierAttachment, SupplierFollowup, SupplierItem, SupplierType, User
+from backend.seed_data import SERVICE_SUB_CATEGORIES, fixture_name, seed_database
 
 
-SENSITIVE = {"unit_cost", "payment_terms", "estimated_annual_amount", "contact_info", "remark"}
+SENSITIVE = {"unit_cost", "payment_terms", "estimated_annual_amount", "contact_info", "remark", "support_detail"}
 
 
 def headers(user=2, source="web"):
@@ -34,8 +36,9 @@ def headers(user=2, source="web"):
 
 @pytest.fixture
 def client(tmp_path):
-    app = create_app(Settings(database_url=f"sqlite:///{(tmp_path / 'test_srm.db').as_posix()}",
-                              port=8001, demo_auth_enabled=True))
+    app = create_app(Settings(_env_file=None, database_url=f"sqlite:///{(tmp_path / 'test_srm.db').as_posix()}",
+                              port=8001, demo_auth_enabled=True, ai_role_switch_strict=False,
+                              uploads_dir=tmp_path / "uploads"))
     with TestClient(app) as http:
         with app.state.session_factory() as session:
             seed_database(session, base_date=date.today())
@@ -93,13 +96,290 @@ def count(session, model):
     return session.scalar(select(func.count()).select_from(model))
 
 
+def test_additive_migration_preserves_rows_and_audit(client):
+    engine = client.app.state.engine
+    client.patch("/api/suppliers/1", headers=headers(), json={"remark": "迁移保留的审计记录"}).raise_for_status()
+    with engine.begin() as connection:
+        connection.exec_driver_sql("DROP TABLE supplier_attachments")
+        connection.exec_driver_sql("ALTER TABLE suppliers DROP COLUMN sub_category")
+        connection.exec_driver_sql("ALTER TABLE supplier_items DROP COLUMN completion_time_metric")
+    create_tables(engine)
+    create_tables(engine)
+    with client.app.state.session_factory() as session:
+        assert (count(session, Supplier), count(session, SupplierItem), count(session, SupplierFollowup)) == (150, 450, 600)
+        assert count(session, AuditLog) == 1
+        assert count(session, SupplierAttachment) == 0
+    original = get_ok(client, "/api/suppliers/1")
+    assert original["remark"] == "迁移保留的审计记录" and original["sub_category"] is None
+    assert all(row["completion_time_metric"] is None for row in original["items"])
+
+
+def test_service_custom_fields_filter_mask_and_export(client):
+    created = client.post("/api/suppliers", headers=headers(), json=supplier_payload(
+        supplier_type="服务外包", sub_category="=外部咨询分类",
+    ))
+    assert created.status_code == 201, created.text
+    supplier_id = created.json()["id"]
+    path = f"/api/suppliers/{supplier_id}"
+    assert [row["id"] for row in get_ok(client, "/api/suppliers", user=8, sub_category="=外部咨询分类")["items"]] == [supplier_id]
+    item = client.post(f"{path}/items", headers=headers(), json=item_payload(
+        lead_time_days=None, completion_time_metric="@工作日内按成果验收",
+    ))
+    assert item.status_code == 201, item.text
+    assert item.json()["lead_time_days"] is None and item.json()["completion_time_metric"] == "@工作日内按成果验收"
+    item_url = f"{path}/items/{item.json()['id']}"
+    too_long = client.patch(item_url, headers=headers(), json={"completion_time_metric": "超" * 201})
+    assert too_long.status_code == 422
+    updated = client.patch(item_url, headers=headers(), json={"completion_time_metric": "= 审核后四小时提交结果"})
+    assert updated.status_code == 200 and updated.json()["completion_time_metric"] == "= 审核后四小时提交结果"
+    public = get_ok(client, path, user=8)
+    assert public["sub_category"] == "=外部咨询分类"
+    assert public["items"][0]["completion_time_metric"] == "= 审核后四小时提交结果"
+    assert public["items"][0]["lead_time_days"] is None and public["lead_time_days"] is None
+    assert_masked(public)
+    for route, field, expected in (
+        ("/api/suppliers/export", "sub_category", "'=外部咨询分类"),
+        ("/api/suppliers/inventory/export", "completion_time_metric", "'= 审核后四小时提交结果"),
+    ):
+        response = client.get(route, headers=headers())
+        assert response.status_code == 200 and response.content.startswith(b"\xef\xbb\xbf")
+        rows = list(csv.DictReader(io.StringIO(response.content.decode("utf-8-sig"))))
+        assert any(row[field] == expected for row in rows)
+        assert client.get(route, headers=headers(8)).status_code == 403
+    assert client.patch(path, headers=headers(), json={"sub_category": "分" * 101}).status_code == 422
+    changed = client.patch(path, headers=headers(), json={"supplier_type": "原材料"})
+    assert changed.status_code == 200 and changed.json()["sub_category"] is None
+    assert client.patch(path, headers=headers(), json={"sub_category": "无效分类"}).status_code == 422
+
+
+def test_catalog_timing_depends_on_supplier_type_on_every_surface(client):
+    material = get_ok(client, "/api/suppliers/1")["items"][0]
+    service = get_ok(client, "/api/suppliers/40")["items"][0]
+    assert client.post("/api/suppliers/40/items", headers=headers(), json=item_payload()).status_code == 422
+    assert client.post("/api/suppliers/1/items", headers=headers(),
+                       json=item_payload(completion_time_metric="客户自定义验收时限")).status_code == 422
+    assert client.patch(f"/api/suppliers/40/items/{service['id']}", headers=headers(),
+                        json={"lead_time_days": 5}).status_code == 422
+    assert client.patch(f"/api/suppliers/1/items/{material['id']}", headers=headers(),
+                        json={"completion_time_metric": "客户自定义验收时限"}).status_code == 422
+    with client.app.state.session_factory() as session:
+        session.get(SupplierItem, service["id"]).lead_time_days = 5
+        session.get(SupplierItem, service["id"]).completion_time_metric = "收齐材料后四小时复核"
+        session.get(SupplierItem, material["id"]).completion_time_metric = "旧库的历史字段"
+        session.commit()
+    for user in (3, 8):
+        directory_item = get_ok(client, "/api/suppliers/40", user=user)["items"][0]
+        assert directory_item["lead_time_days"] is None
+        assert directory_item["completion_time_metric"] == "收齐材料后四小时复核"
+        ledger = get_ok(client, "/api/suppliers/inventory", user=user, page_size=100,
+                        keyword="SUP-2026-0040")["items"]
+        assert next(row for row in ledger if row["id"] == service["id"])["lead_time_days"] is None
+        material_row = get_ok(client, "/api/suppliers/1", user=user)["items"][0]
+        assert material_row["lead_time_days"] > 0 and material_row["completion_time_metric"] is None
+    with client.app.state.session_factory() as session:
+        assert session.get(SupplierItem, service["id"]).lead_time_days == 5
+        assert session.get(SupplierItem, material["id"]).completion_time_metric == "旧库的历史字段"
+
+
+def test_all_service_sub_categories_are_seeded_and_filterable(client):
+    services = get_ok(client, "/api/suppliers", user=8, supplier_type="服务外包", page_size=100)
+    assert services["total"] == 22
+    counts = Counter(row["sub_category"] for row in services["items"])
+    assert set(counts) == set(SERVICE_SUB_CATEGORIES)
+    assert sorted(counts.values()) == [4, 4, 4, 5, 5]
+    for category in SERVICE_SUB_CATEGORIES:
+        filtered = get_ok(client, "/api/suppliers", user=8, sub_category=category, page_size=100)
+        assert filtered["total"] == counts[category]
+        assert all(row["supplier_type"] == "服务外包" and row["sub_category"] == category for row in filtered["items"])
+    for sku in ("SKU-A100", "SKU-B200"):
+        inventory = get_ok(client, "/api/suppliers/inventory", user=8, sku=sku, only_qualified=True, page_size=100)
+        assert len({row["supplier_id"] for row in inventory["items"]}) > 1
+
+
+def test_scheme_b_replay_preserves_historical_authors_and_custom_category(client):
+    with client.app.state.session_factory() as session:
+        session.get(User, 5).department_id = "procurement_other"
+        session.add_all([
+            User(id=1, employee_code="EMP001", name="旧董事长", job_title="董事长", role=Role.DECISION_MAKER, department_id="company"),
+            User(id=7, employee_code="EMP007", name="旧法务", job_title="法务", role=Role.PRESALES_SUPPORT, department_id="legal"),
+            User(id=9, employee_code="EMP009", name="旧市场", job_title="市场", role=Role.MARKETING, department_id="marketing"),
+        ])
+        session.flush()
+        service = session.get(Supplier, 40)
+        service.sub_category = "合同复核专线"
+        service.support_assignee_id = 7
+        misplaced = session.get(Supplier, 39)
+        misplaced.supplier_type = SupplierType.OUTSOURCING
+        misplaced.supplier_name = fixture_name(39, SupplierType.OUTSOURCING)
+        session.get(Supplier, 2).department_id = "procurement_other"
+        followup = session.scalar(select(SupplierFollowup).where(SupplierFollowup.supplier_id == 40).limit(1))
+        followup.operator_id = 7
+        historical_followup = followup.id
+        session.add(AuditLog(user_id=7, client_source="web", action="update", target_type="supplier", target_id=40,
+                             department_id="procurement_other", changes_json={"remark": {"before": None, "after": "历史归属"}}))
+        session.commit()
+        seed_database(session)
+        seed_database(session)
+        assert (count(session, Supplier), count(session, SupplierItem), count(session, SupplierFollowup)) == (150, 450, 600)
+        assert session.get(Supplier, 40).sub_category == "合同复核专线"
+        assert session.get(Supplier, 40).support_assignee_id == 6
+        assert session.get(Supplier, 39).supplier_type == SupplierType.RAW_MATERIAL
+        assert session.get(Supplier, 2).department_id == "procurement"
+        assert session.get(SupplierFollowup, historical_followup).operator_id == 7
+        assert all(not session.get(User, user).is_active for user in (1, 7, 9))
+    audits = get_ok(client, "/api/audit-logs", user=3)["items"]
+    assert [(row["user_id"], row["department_id"], row["changes_json"]) for row in audits] == [
+        (7, "procurement_other", {"remark": {"before": None, "after": "历史归属"}}),
+    ]
+    for retired in (1, 7, 9):
+        for source in ("web", "ai_skill"):
+            assert client.get("/api/suppliers", headers=headers(retired, source)).status_code == 401
+            assert client.post("/api/suppliers", headers=headers(retired, source), json=supplier_payload()).status_code == 401
+
+
+def test_attachment_upload_audit_and_download_scope(client):
+    api = "/api/suppliers/1/attachments"
+    source = headers(4, "ai_skill")
+    data = b"%PDF-1.4\nSample certificate"
+    response = client.post(api, headers=source, files={"file": ("资质.pdf", data, "text/html")}, data={"category": "资格证明"})
+    assert response.status_code == 201, response.text
+    row = response.json()
+    assert row["original_filename"] == "资质.pdf" and row["size_bytes"] == len(data)
+    assert row["content_type"] == "application/pdf" and row["category"] == "资格证明"
+    assert row["client_source"] == "ai_skill" and row["uploaded_by"] == 4
+    assert "storage_name" not in row
+    files = list(client.app.state.settings.uploads_dir.iterdir())
+    assert len(files) == 1 and re.fullmatch(r"[0-9a-f]{32}\.pdf", files[0].name)
+    path = f"{api}/{row['id']}/download"
+    for user in (2, 3, 4, 5, 6):
+        assert get_ok(client, api, user=user)["items"] == [row]
+        download = client.get(path, headers=headers(user))
+        assert download.status_code == 200 and download.content == data
+        assert download.headers["content-disposition"].startswith("attachment")
+        assert download.headers["x-content-type-options"] == "nosniff"
+    for user in (8, 10):
+        assert client.get(api, headers=headers(user)).status_code == 403
+        assert client.get(path, headers=headers(user)).status_code == 403
+    assert client.get(path, headers=headers(5, "ai_skill")).status_code == 404
+    assert client.get(path, headers=headers(7)).status_code == 401
+    assert client.get(path.replace("/suppliers/1/", "/suppliers/2/"), headers=headers()).status_code == 404
+    assert client.get("/uploads/" + files[0].name, headers=headers()).status_code == 404
+    assert client.delete(path.removesuffix("/download"), headers=headers()).status_code in (404, 405)
+    logs = get_ok(client, "/api/audit-logs", user=10)["items"]
+    entry = next(log for log in logs if log["action"] == "upload_attachment")
+    assert entry["target_id"] == 1 and entry["client_source"] == "ai_skill"
+    assert entry["changes_json"]["attachment_id"] == {"before": None, "after": row["id"]}
+    assert entry["changes_json"]["original_filename"] == {"before": None, "after": "资质.pdf"}
+    assert "storage_name" not in entry["changes_json"]
+    assert client.patch("/api/suppliers/1", headers=headers(4), json={"need_support": False}).status_code == 200
+    assert client.get(api, headers=headers(6)).status_code == 404
+    assert client.get(path, headers=headers(6)).status_code == 404
+
+
+def test_attachment_rejection_and_rollback(client, monkeypatch):
+    from backend.services import attachments
+
+    api = "/api/suppliers/1/attachments"
+    for user in (6, 8, 10):
+        assert client.post(api, headers=headers(user), files={"file": ("doc.pdf", b"%PDF")}).status_code == 403
+    assert client.post(api, headers=headers(5), files={"file": ("doc.pdf", b"%PDF")}).status_code == 403
+    assert client.post(api, headers=headers(5, "ai_skill"), files={"file": ("doc.pdf", b"%PDF")}).status_code == 404
+    for filename, body, expected in (
+        ("doc.pdf.exe", b"bad", 422), ("empty.png", b"", 422), ("big.pdf", b"x" * (10 * 1024 * 1024 + 1), 413),
+        ("huge.pdf", b"x" * (10 * 1024 * 1024 + 65536), 413),
+    ):
+        response = client.post(api, headers=headers(), files={"file": (filename, body)})
+        assert response.status_code == expected, response.text
+    assert client.post(api, headers=headers(), files={"file": ("doc.pdf", b"%PDF")}, data={"category": "非法"}).status_code == 422
+
+    def fail_audit(*args, **kwargs):
+        raise HTTPException(409, "模拟审计提交失败")
+
+    monkeypatch.setattr(attachments, "record_diff", fail_audit)
+    assert client.post(api, headers=headers(), files={"file": ("retry.pdf", b"%PDF")}).status_code == 409
+    assert get_ok(client, api)["items"] == []
+    assert get_ok(client, "/api/audit-logs", user=10)["items"] == []
+    assert not list(client.app.state.settings.uploads_dir.iterdir())
+
+
+def test_attachment_commits_once_and_removes_file_when_commit_fails(client):
+    factory = client.app.state.session_factory
+    attempts = []
+
+    def observe_commit(_session):
+        attempts.append(True)
+        if len(attempts) == 2:
+            raise IntegrityError("COMMIT", None, RuntimeError("attachment commit rejected"))
+
+    api = "/api/suppliers/1/attachments"
+    event.listen(factory, "before_commit", observe_commit)
+    try:
+        for filename, status in (("accepted.pdf", 201), ("rolled-back.pdf", 409)):
+            result = client.post(api, headers=headers(), files={"file": (filename, b"%PDF")})
+            assert result.status_code == status, result.text
+    finally:
+        event.remove(factory, "before_commit", observe_commit)
+    assert len(attempts) == 2
+    assert [row["original_filename"] for row in get_ok(client, api)["items"]] == ["accepted.pdf"]
+    assert len(list(client.app.state.settings.uploads_dir.iterdir())) == 1
+    assert [log["changes_json"]["original_filename"]["after"]
+            for log in get_ok(client, "/api/audit-logs", user=10)["items"]] == ["accepted.pdf"]
+
+
+def test_ai_business_mutations_roll_back_when_audit_cannot_be_saved(client):
+    engine = client.app.state.engine
+    factory = client.app.state.session_factory
+    with factory() as session:
+        service_item_id = session.scalar(select(SupplierItem.id).where(SupplierItem.supplier_id == 40).order_by(SupplierItem.id))
+        before = (count(session, Supplier), count(session, SupplierItem), count(session, AuditLog),
+                  session.get(Supplier, 1).remark, session.get(SupplierItem, service_item_id).completion_time_metric)
+
+    def reject_audit(_connection, _cursor, statement, parameters, _context, _executemany):
+        if statement.startswith("INSERT INTO audit_logs"):
+            raise IntegrityError(statement, parameters, RuntimeError("audit insert rejected"))
+
+    event.listen(engine, "before_cursor_execute", reject_audit)
+    try:
+        for method, path, payload in (
+            ("POST", "/api/suppliers", supplier_payload()),
+            ("PATCH", "/api/suppliers/1", {"remark": "禁止落库"}),
+            ("POST", "/api/suppliers/1/items", item_payload()),
+            ("PATCH", f"/api/suppliers/40/items/{service_item_id}", {"completion_time_metric": "禁止落库"}),
+        ):
+            response = client.request(method, path, headers=headers(3, "ai_skill"), json=payload)
+            assert response.status_code == 409, response.text
+            with factory() as session:
+                assert (count(session, Supplier), count(session, SupplierItem), count(session, AuditLog),
+                        session.get(Supplier, 1).remark, session.get(SupplierItem, service_item_id).completion_time_metric) == before
+    finally:
+        event.remove(engine, "before_cursor_execute", reject_audit)
+
+
+def test_ai_buyer_cannot_assign_or_create_restricted_duplicate(client):
+    actor = headers(4, "ai_skill")
+    response = client.post("/api/suppliers", headers=actor, json=supplier_payload(owner_id=None, collaborator_ids=[5]))
+    assert response.status_code == 403
+    response = client.post("/api/suppliers/1/assignment", headers=actor, json={"owner_id": 4, "collaborator_ids": [5]})
+    assert response.status_code == 403
+    restricted_contact = "srm-ai-restricted-duplicate@example.invalid"
+    with client.app.state.session_factory() as session:
+        session.get(Supplier, 2).contact_info = restricted_contact
+        session.commit()
+    duplicates = get_ok(client, "/api/suppliers/duplicates", user=4, source="ai_skill", contact_info=restricted_contact)
+    assert duplicates == {"matches": [], "restricted_match": True}
+    response = client.post("/api/suppliers", headers=actor, json=supplier_payload(owner_id=None, contact_info=restricted_contact))
+    assert response.status_code == 409 and restricted_contact not in response.text
+    with client.app.state.session_factory() as session:
+        assert count(session, Supplier) == 150 and count(session, AuditLog) == 0
+
+
 def test_seed_counts_roles_and_reentrant_preserve_edits(client):
     with client.app.state.session_factory() as session:
-        assert count(session, User) == 10
+        assert count(session, User) == 7
         assert count(session, Supplier) == 150
         assert count(session, SupplierItem) == 450
         assert count(session, SupplierFollowup) == 600
-        assert sorted(Counter(session.scalars(select(Supplier.supplier_type))).values()) == [30] * 5
+        assert sorted(Counter(session.scalars(select(Supplier.supplier_type))).values()) == [22, 32, 32, 32, 32]
         assert sorted(Counter(session.scalars(select(Supplier.stage))).values()) == [21] * 4 + [22] * 3
         assert sorted(Counter(session.scalars(select(Supplier.grade))).values()) == [37, 37, 38, 38]
         suppliers = list(session.scalars(select(Supplier)))
@@ -108,7 +388,10 @@ def test_seed_counts_roles_and_reentrant_preserve_edits(client):
         assert all(row.supplier_name.endswith(("有限公司", "有限责任公司"))
                    and not re.search(r"示例|脱敏|测试|\d", row.supplier_name) for row in suppliers)
         assert all(re.fullmatch(r"[\u4e00-\u9fff]{2,3}", row.contact_name) for row in suppliers)
-        assert set(session.scalars(select(User.employee_code))) == {f"EMP{i:03d}" for i in range(1, 11)}
+        assert set(session.scalars(select(User.employee_code))) == {f"EMP{i:03d}" for i in (2, 3, 4, 5, 6, 8, 10)}
+        assert Counter(row.owner_id for row in suppliers) == {3: 50, 4: 50, 5: 50}
+        assert {row.department_id for row in suppliers} == {"procurement"}
+        assert sum(row.need_support and row.support_assignee_id == 6 for row in suppliers) == 31
         assert {"SKU-A100", "SKU-B200"} <= set(session.scalars(select(SupplierItem.sku_code)))
         assert any(str(getattr(status, "value", status)) == "紧张预警"
                    for status in session.scalars(select(SupplierItem.status)))
@@ -144,7 +427,7 @@ def test_inactive_identity_and_numeric_identity(client):
 
 
 def test_explicit_demo_auth_disable(tmp_path):
-    app = create_app(Settings(database_url=f"sqlite:///{(tmp_path / 'off.db').as_posix()}",
+    app = create_app(Settings(_env_file=None, database_url=f"sqlite:///{(tmp_path / 'off.db').as_posix()}",
                               port=8001, demo_auth_enabled=False))
     with TestClient(app) as http:
         with app.state.session_factory() as session:
@@ -155,13 +438,12 @@ def test_explicit_demo_auth_disable(tmp_path):
 
 def test_employee_directory_is_authenticated(client):
     assert client.get("/api/users").status_code == 401
-    response = get_ok(client, "/api/users")
-    users = response if isinstance(response, list) else response["items"]
-    assert len(users) == 10
-    assert {u["employee_code"] for u in users} == {f"EMP{i:03d}" for i in range(1, 11)}
+    for user, users in ((2, {2, 3, 4, 5, 6, 8, 10}), (3, {3, 4, 5, 6}), (4, {4, 6}),
+                        (5, {5, 6}), (6, {6}), (8, {8}), (10, {10})):
+        assert {row["id"] for row in get_ok(client, "/api/users", user=user)} == users
 
 
-@pytest.mark.parametrize("user", [1, 2, 8, 9])
+@pytest.mark.parametrize("user", [2, 3, 8])
 def test_global_directory_scopes(client, user):
     assert get_ok(client, "/api/suppliers", user=user)["total"] == 150
 
@@ -170,7 +452,7 @@ def test_manager_buyer_support_scopes_and_hidden_ids(client):
     manager = get_ok(client, "/api/suppliers", user=3, page_size=100)
     assert manager["items"]
     assert all(row["department_id"] == "procurement" for row in manager["items"])
-    assert client.get("/api/suppliers/2", headers=headers(3)).status_code == 404
+    assert get_ok(client, "/api/suppliers/2", user=3)["owner_id"] == 5
     buyer = get_ok(client, "/api/suppliers", user=4, page_size=100)
     assert {1, 2} <= {row["id"] for row in buyer["items"]}
     assert all(row["owner_id"] == 4 or 4 in row.get("collaborator_ids", []) for row in buyer["items"])
@@ -182,13 +464,17 @@ def test_manager_buyer_support_scopes_and_hidden_ids(client):
 
 
 def test_ai_buyer_has_only_owned_records(client):
-    web = get_ok(client, "/api/suppliers", user=4, page_size=100)
-    ai = get_ok(client, "/api/suppliers", user=4, source="ai_skill", page_size=100)
-    assert 2 in {row["id"] for row in web["items"]}
-    assert all(row["owner_id"] == 4 for row in ai["items"])
-    assert client.get("/api/suppliers/2", headers=headers(4, "ai_skill")).status_code == 404
-    inventory = get_ok(client, "/api/suppliers/inventory", user=4, source="ai_skill", page_size=100)
-    assert 2 not in {row["supplier_id"] for row in inventory["items"]}
+    for buyer, collaborator, outside in ((4, 2, 5), (5, 1, 4)):
+        web = get_ok(client, "/api/suppliers", user=buyer, page_size=100)
+        ai = get_ok(client, "/api/suppliers", user=buyer, source="ai_skill", page_size=100)
+        assert (web["total"], ai["total"]) == (51, 50)
+        assert collaborator in {row["id"] for row in web["items"]}
+        assert outside not in {row["id"] for row in web["items"]}
+        assert all(row["owner_id"] == buyer for row in ai["items"])
+        assert_masked(get_ok(client, f"/api/suppliers/{collaborator}", user=buyer))
+        assert client.get(f"/api/suppliers/{collaborator}", headers=headers(buyer, "ai_skill")).status_code == 404
+        inventory = get_ok(client, "/api/suppliers/inventory", user=buyer, source="ai_skill", page_size=100)
+        assert collaborator not in {row["supplier_id"] for row in inventory["items"]}
 
 
 def test_support_assignment_and_support_flag_both_required(client):
@@ -200,19 +486,21 @@ def test_support_assignment_and_support_flag_both_required(client):
     with client.app.state.session_factory() as session:
         row = session.get(Supplier, 1)
         row.need_support = True
-        row.support_assignee_id = 7
+        row.support_assignee_id = None
         session.commit()
     assert client.get("/api/suppliers/1", headers=headers(6)).status_code == 404
-    assert get_ok(client, "/api/suppliers/1", user=7)["id"] == 1
 
 
+@pytest.mark.parametrize("source", ["web", "ai_skill"])
 @pytest.mark.parametrize("path", ["/api/suppliers", "/api/suppliers/1", "/api/suppliers/inventory",
-                                 "/api/suppliers/summary", "/api/suppliers/alerts", "/api/suppliers/export"])
-def test_system_admin_has_no_business_access(client, path):
-    assert client.get(path, headers=headers(10)).status_code == 403
+                                 "/api/suppliers/summary", "/api/suppliers/alerts", "/api/suppliers/export",
+                                 "/api/suppliers/duplicates", "/api/suppliers/inventory/export",
+                                 "/api/suppliers/1/attachments", "/api/suppliers/1/attachments/1/download"])
+def test_system_admin_has_no_business_access(client, path, source):
+    assert client.get(path, headers=headers(10, source)).status_code == 403
 
 
-@pytest.mark.parametrize("user", [6, 8, 9])
+@pytest.mark.parametrize("user", [6, 8])
 @pytest.mark.parametrize("source", ["web", "ai_skill"])
 def test_all_read_surfaces_mask_sensitive_fields(client, user, source):
     for path in ("/api/suppliers", "/api/suppliers/1", "/api/suppliers/inventory", "/api/suppliers/alerts"):
@@ -310,8 +598,12 @@ def test_dashboard_is_authorized_and_department_scoped(client):
     assert len(all_summary["by_type"]) == 5
     manager_summary = get_ok(client, "/api/suppliers/summary", user=3)
     assert manager_summary["total"] == get_ok(client, "/api/suppliers", user=3)["total"]
-    assert manager_summary["total"] < all_summary["total"]
-    for user in (4, 5, 6, 7, 8, 9, 10):
+    assert manager_summary["total"] == all_summary["total"]
+    with client.app.state.session_factory() as session:
+        session.get(Supplier, 2).department_id = "other"
+        session.commit()
+    assert get_ok(client, "/api/suppliers/summary", user=3)["total"] == 149
+    for user in (4, 5, 6, 8, 10):
         assert client.get("/api/suppliers/summary", headers=headers(user)).status_code == 403
 
 
@@ -346,7 +638,7 @@ def test_duplicate_exact_fuzzy_and_restricted_disclosure(client):
     assert any(row["id"] == 2 for row in exact["matches"])
     contact = get_ok(client, "/api/suppliers/duplicates", user=5, contact_info=buyer5_own["contact_info"])
     assert any(row["id"] == 2 for row in contact["matches"])
-    restricted = get_ok(client, "/api/suppliers/duplicates", user=3, supplier_name=outside["supplier_name"])
+    restricted = get_ok(client, "/api/suppliers/duplicates", user=4, source="ai_skill", supplier_name=outside["supplier_name"])
     assert restricted["restricted_match"] is True
     assert 2 not in {row["id"] for row in restricted["matches"]}
     text = json.dumps(restricted, ensure_ascii=False)
@@ -359,25 +651,26 @@ def test_duplicate_exact_fuzzy_and_restricted_disclosure(client):
     assert 2 not in {row["id"] for row in excluded["matches"]}
 
 
-@pytest.mark.parametrize("user", [8, 9, 10])
+@pytest.mark.parametrize("user", [6, 8, 10])
 def test_unauthorized_duplicate_probe_is_denied(client, user):
     assert client.get("/api/suppliers/duplicates", headers=headers(user),
                       params={"contact_info": "private"}).status_code == 403
 
 
-@pytest.mark.parametrize("user", [1, 6, 7, 8, 9, 10])
+@pytest.mark.parametrize("user", [6, 8, 10])
 def test_create_supplier_denied_roles(client, user):
     assert client.post("/api/suppliers", headers=headers(user), json=supplier_payload()).status_code == 403
 
 
-@pytest.mark.parametrize("user", [2, 3, 4])
+@pytest.mark.parametrize("user", [2, 3, 4, 5])
 def test_supplier_create_unique_business_code(client, user):
-    response = client.post("/api/suppliers", headers=headers(user), json=supplier_payload())
+    owner_id = None if user in (4, 5) else 4
+    response = client.post("/api/suppliers", headers=headers(user), json=supplier_payload(owner_id=owner_id))
     assert response.status_code in (200, 201), response.text
     row = response.json()
     assert re.fullmatch(r"SUP-\d{4}-\d{4,}", row["supplier_code"])
     other = client.post("/api/suppliers", headers=headers(user),
-                        json=supplier_payload(supplier_name="另一家全新测试企业", contact_info="another@example.invalid"))
+                        json=supplier_payload(supplier_name="另一家全新测试企业", contact_info="another@example.invalid", owner_id=owner_id))
     assert other.status_code in (200, 201), other.text
     assert other.json()["supplier_code"] != row["supplier_code"]
 
@@ -404,7 +697,7 @@ def test_create_validation(client, change):
     assert client.post("/api/suppliers", headers=headers(), json=supplier_payload(**change)).status_code == 422
 
 
-@pytest.mark.parametrize("user", [1, 6, 7, 8, 9, 10])
+@pytest.mark.parametrize("user", [6, 8, 10])
 def test_supplier_edit_denied_roles(client, user):
     assert client.patch("/api/suppliers/1", headers=headers(user), json={"remark": "changed"}).status_code == 403
 
@@ -414,43 +707,47 @@ def test_buyer_cannot_edit_collaboration_or_self_assign(client):
     response = client.patch("/api/suppliers/1", headers=headers(4), json={"owner_id": 5})
     assert response.status_code in (403, 422)
     assert get_ok(client, "/api/suppliers/1")["owner_id"] == 4
+    assert client.post("/api/suppliers", headers=headers(4), json=supplier_payload(owner_id=4)).status_code == 403
     assert client.post("/api/suppliers", headers=headers(4), json=supplier_payload(owner_id=5)).status_code == 403
 
 
 def test_assignment_role_scope_and_validation(client):
-    for user in (1, 4, 6, 8, 10):
+    for user in (4, 5, 6, 8, 10):
         assert client.post("/api/suppliers/1/assignment", headers=headers(user),
                            json={"owner_id": 5, "collaborator_ids": []}).status_code == 403
     invalid = client.post("/api/suppliers/1/assignment", headers=headers(),
                           json={"owner_id": 8, "collaborator_ids": []})
     assert invalid.status_code == 422
-    outside = client.post("/api/suppliers/1/assignment", headers=headers(3),
-                          json={"owner_id": 5, "collaborator_ids": []})
-    assert outside.status_code == 403
-    assigned = client.post("/api/suppliers/1/assignment", headers=headers(),
+    assigned = client.post("/api/suppliers/1/assignment", headers=headers(3),
                            json={"owner_id": 5, "collaborator_ids": [4]})
     assert assigned.status_code == 200, assigned.text
     assert assigned.json()["owner_id"] == 5
-    assert assigned.json()["department_id"] == "procurement_other"
+    assert assigned.json()["department_id"] == "procurement"
+    with client.app.state.session_factory() as session:
+        session.get(User, 5).department_id = "other"
+        session.commit()
+    outside = client.post("/api/suppliers/1/assignment", headers=headers(3), json={"owner_id": 5, "collaborator_ids": []})
+    assert outside.status_code == 403
+    assert client.post("/api/suppliers/1/assignment", headers=headers(2), json={"owner_id": 5}).status_code == 200
     assert client.get("/api/suppliers/1", headers=headers(3)).status_code == 404
 
 
-@pytest.mark.parametrize("user", [1, 2, 3, 4])
-def test_ai_freeze_is_blocked_in_all_existing_supplier_paths(client, user):
+@pytest.mark.parametrize("user,supplier_id", [(2, 1), (3, 1), (4, 1), (5, 2)])
+def test_ai_freeze_is_blocked_in_all_existing_supplier_paths(client, user, supplier_id):
     for method, path, payload in (
-        ("post", "/api/suppliers/1/stage", {"stage": "冻结停用"}),
-        ("patch", "/api/suppliers/1", {"stage": "冻结停用"}),
-        ("post", "/api/suppliers/1/followups", followup_payload(stage_after="冻结停用")),
+        ("post", f"/api/suppliers/{supplier_id}/stage", {"stage": "冻结停用"}),
+        ("patch", f"/api/suppliers/{supplier_id}", {"stage": "冻结停用"}),
+        ("post", f"/api/suppliers/{supplier_id}/followups", followup_payload(stage_after="冻结停用")),
     ):
         response = getattr(client, method)(path, headers=headers(user, "ai_skill"), json=payload)
         assert response.status_code == 403, (path, response.text)
-    assert get_ok(client, "/api/suppliers/1")["stage"] != "冻结停用"
+    assert get_ok(client, f"/api/suppliers/{supplier_id}")["stage"] != "冻结停用"
 
 
 @pytest.mark.parametrize("source", ["web", "ai_skill"])
 def test_buyer_cannot_freeze_on_create(client, source):
     response = client.post("/api/suppliers", headers=headers(4, source),
-                           json=supplier_payload(stage="冻结停用"))
+                           json=supplier_payload(stage="冻结停用", owner_id=None))
     assert response.status_code == 403
 
 
@@ -460,18 +757,18 @@ def test_ai_privileged_create_cannot_freeze(client, user):
                        json=supplier_payload(stage="冻结停用")).status_code == 403
 
 
-@pytest.mark.parametrize("user", [1, 2, 3])
+@pytest.mark.parametrize("user", [2, 3])
 def test_web_privileged_freeze(client, user):
     response = client.post("/api/suppliers/1/stage", headers=headers(user), json={"stage": "冻结停用"})
     assert response.status_code == 200, response.text
     assert get_ok(client, "/api/suppliers/1")["stage"] == "冻结停用"
 
 
-def test_regular_stage_buyer_and_chairman_boundaries(client):
+def test_regular_stage_buyer_and_support_boundaries(client):
     response = client.post("/api/suppliers/1/stage", headers=headers(4, "ai_skill"),
                            json={"stage": "观察整改"})
     assert response.status_code == 200, response.text
-    assert client.post("/api/suppliers/1/stage", headers=headers(1),
+    assert client.post("/api/suppliers/1/stage", headers=headers(6),
                        json={"stage": "商务议价"}).status_code == 403
     assert client.post("/api/suppliers/1/stage", headers=headers(4),
                        json={"stage": "冻结停用"}).status_code == 403
@@ -479,7 +776,7 @@ def test_regular_stage_buyer_and_chairman_boundaries(client):
                        json={"stage": "商务议价"}).status_code == 403
 
 
-@pytest.mark.parametrize("user", [8, 9, 10])
+@pytest.mark.parametrize("user", [8, 10])
 def test_sales_and_admin_cannot_write_any_business_endpoint(client, user):
     routes = [
         ("post", "/api/suppliers", supplier_payload()),
@@ -513,7 +810,7 @@ def test_followup_append_scope_stage_and_master_sync(client):
     assert supported.status_code in (200, 201), supported.text
     assert client.post("/api/suppliers/1/followups", headers=headers(6),
                        json=followup_payload(stage_after="合格准入")).status_code == 403
-    assert client.post("/api/suppliers/1/followups", headers=headers(7),
+    assert client.post("/api/suppliers/2/followups", headers=headers(6),
                        json=followup_payload()).status_code == 404
 
 
@@ -525,7 +822,7 @@ def test_backdated_followup_does_not_regress_latest_time(client):
     assert get_ok(client, "/api/suppliers/1")["last_followup_at"] == master["last_followup_at"]
 
 
-@pytest.mark.parametrize("user", [1, 6, 8, 10])
+@pytest.mark.parametrize("user", [6, 8, 10])
 def test_item_write_restricted_roles(client, user):
     assert client.post("/api/suppliers/1/items", headers=headers(user), json=item_payload()).status_code == 403
     assert client.patch("/api/suppliers/1/items/1", headers=headers(user),
@@ -554,9 +851,10 @@ def test_invalid_inventory_write(client, change):
     assert client.post("/api/suppliers/1/items", headers=headers(), json=item_payload(**change)).status_code == 422
 
 
-@pytest.mark.parametrize("user", [4, 5, 6, 7, 8, 9, 10])
+@pytest.mark.parametrize("user", [4, 5, 6, 8, 10])
 def test_export_denied_roles(client, user):
-    assert client.get("/api/suppliers/export", headers=headers(user)).status_code == 403
+    for route in ("/api/suppliers/export", "/api/suppliers/inventory/export"):
+        assert client.get(route, headers=headers(user)).status_code == 403
 
 
 def test_csv_bom_formula_injection_and_scope(client):
@@ -607,11 +905,16 @@ def test_audit_diff_source_noop_and_scope(client):
                         json={"remark": "审核后更新底价"}).status_code == 200
     with client.app.state.session_factory() as session:
         assert count(session, AuditLog) == before_count
-    for user in (4, 5, 6, 8, 9):
+    for user in (4, 5, 6, 8):
         assert client.get("/api/audit-logs", headers=headers(user)).status_code == 403
-    client.patch("/api/suppliers/2", headers=headers(5), json={"remark": "其他采购部门审计样本"})
+    client.patch("/api/suppliers/2", headers=headers(5), json={"remark": "同一采购部门审计样本"}).raise_for_status()
+    with client.app.state.session_factory() as session:
+        session.get(Supplier, 3).department_id = "other"
+        session.commit()
+    client.patch("/api/suppliers/3", headers=headers(2), json={"remark": "其他采购部门审计样本"}).raise_for_status()
     manager = get_ok(client, "/api/audit-logs", user=3, page_size=100)["items"]
     assert all(log["department_id"] == "procurement" for log in manager)
+    assert "同一采购部门审计样本" in json.dumps(manager, ensure_ascii=False)
     assert "其他采购部门审计样本" not in json.dumps(manager, ensure_ascii=False)
 
 
@@ -619,7 +922,7 @@ def test_followup_stage_and_item_audits_are_recorded(client):
     client.post("/api/suppliers/1/followups", headers=headers(4, "ai_skill"),
                 json=followup_payload(stage_after="观察整改"))
     client.patch("/api/suppliers/1/items/1", headers=headers(4), json={"available_stock": 42})
-    logs = get_ok(client, "/api/audit-logs", user=1, page_size=100)["items"]
+    logs = get_ok(client, "/api/audit-logs", user=2, page_size=100)["items"]
     assert any(log["target_type"] == "followup" and log["client_source"] == "ai_skill" for log in logs)
     assert any(log["target_type"] == "supplier" and "stage" in log["changes_json"] for log in logs)
     assert any(log["target_type"] == "supplier_item" and "available_stock" in log["changes_json"] for log in logs)
@@ -695,8 +998,12 @@ def test_collaborator_and_support_cannot_read_another_users_free_text(client):
     assert other_text in json.dumps(get_ok(client, "/api/suppliers/1", user=4), ensure_ascii=False)
 
 
-@pytest.mark.parametrize("user,supplier_id", [(3, 2), (5, 1)])
+@pytest.mark.parametrize("user,supplier_id", [(3, 2), (4, 5), (5, 4)])
 def test_department_and_other_owner_cannot_mutate_invisible_supplier(client, user, supplier_id):
+    if user == 3:
+        with client.app.state.session_factory() as session:
+            session.get(Supplier, supplier_id).department_id = "other"
+            session.commit()
     for method, path, payload in (
         ("patch", f"/api/suppliers/{supplier_id}", {"remark": "out of scope"}),
         ("post", f"/api/suppliers/{supplier_id}/stage", {"stage": "观察整改"}),
@@ -828,7 +1135,7 @@ def test_csv_unicode_whitespace_cannot_hide_formula_prefix(client):
         assert by_id[supplier_id]["supplier_name"] == "'" + value
 
 
-@pytest.mark.parametrize("user", [8, 9, 10])
+@pytest.mark.parametrize("user", [8, 10])
 @pytest.mark.parametrize("method,path", [
     ("post", "/api/suppliers"),
     ("patch", "/api/suppliers/1"),

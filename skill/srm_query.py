@@ -34,6 +34,13 @@ REGULAR_STAGES = ("初次寻源", "资质初审", "打样评测", "商务议价"
 ALL_STAGES = (*REGULAR_STAGES, "冻结停用")
 FOLLOWUP_METHODS = ("验厂考察", "样品评测", "线上会议", "商务来访", "电话", "微信", "邮件")
 FOLLOWUP_RESULTS = ("通过", "持续洽谈", "需整改", "待补资料", "准入合格", "暂停合作", "淘汰")
+SOURCE_CHANNELS = ("行业展会", "主动寻源", "内部推荐", "官网询盘", "招标入库", "其他")
+ITEM_STATUSES = ("正常供货", "紧张预警", "暂停供货")
+SUPPLIER_FIELDS = ("supplier_name", "supplier_type", "sub_category", "grade", "stage", "contact_name",
+                   "contact_info", "source_channel", "lead_time_days", "payment_terms", "estimated_annual_amount",
+                   "qualification_expire_at", "next_followup_at", "remark")
+ITEM_FIELDS = ("sku_code", "item_name", "spec", "available_stock", "moq", "lead_time_days",
+               "completion_time_metric", "unit_cost", "status")
 
 
 class CliError(Exception):
@@ -170,20 +177,41 @@ def load_local_config() -> dict:
 
 
 class SrmClient:
-    def __init__(self, api_base: str, user_id: str, timeout: float):
+    def __init__(self, api_base: str, user_id: str, timeout: float, switch_token: str | None):
         self.api_base = validate_api_base(api_base)
         self.user_id = validate_identity(user_id)
+        self.switch_token = switch_token
+        self.authentication = {}
         self.timeout = timeout
         self.opener = build_opener(NoRedirects())
 
+    def check_credentials(self):
+        if self.user_id != DEFAULT_DEMO_USER_ID and not self.switch_token:
+            raise CliError("switch_token_required", "切换到非默认工号需要 SRM 短时令牌，请提供 --switch-token", 403)
+        if self.switch_token and (len(self.switch_token) > 128 or any(not 33 <= ord(c) <= 126 for c in self.switch_token)):
+            raise CliError("invalid_switch_token", "SRM 短时令牌格式无效")
+
+    def read_authentication(self, headers):
+        self.authentication = {}
+        mode = headers.get("X-SRM-Auth-Mode")
+        if mode == "default":
+            self.authentication = {"authentication_method": "default"}
+        elif mode == "switch_token":
+            token_id = headers.get("X-SRM-Switch-Token-Id", "")
+            if token_id.isascii() and token_id.isdigit() and len(token_id) <= 19 and 0 < int(token_id) <= MAX_ID:
+                self.authentication = {"authentication_method": "switch_token", "token_id": int(token_id)}
+
     def request(self, method: str, path: str, params: dict | None = None, payload: dict | None = None):
-        # Paths are built only by the seven fixed commands below.
+        # Commands construct paths from fixed endpoints and validated IDs.
+        self.authentication = {}
         url = self.api_base + path
         values = {key: (str(value).lower() if isinstance(value, bool) else value)
                   for key, value in (params or {}).items() if value is not None}
         if values:
             url += "?" + urlencode(values)
         headers = {"X-User-Id": self.user_id, "X-Client-Source": "ai_skill", "Accept": "application/json"}
+        if self.switch_token:
+            headers["X-Demo-Switch-Token"] = self.switch_token
         data = None
         if payload is not None:
             data = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
@@ -191,6 +219,7 @@ class SrmClient:
         req = Request(url, data=data, headers=headers, method=method)
         try:
             with self.opener.open(req, timeout=self.timeout) as response:
+                self.read_authentication(response.headers)
                 raw = response.read(MAX_RESPONSE_BYTES + 1)
                 if len(raw) > MAX_RESPONSE_BYTES:
                     raise CliError("invalid_response", "SRM 响应过大，请缩小筛选范围")
@@ -210,9 +239,13 @@ class SrmClient:
                     raise CliError("invalid_response", "SRM 返回的 JSON 结构无效")
                 return decoded
         except HTTPError as exc:
+            self.read_authentication(exc.headers)
             if 300 <= exc.code < 400:
                 message = "SRM 返回重定向；为保护员工身份，CLI 不会跟随重定向"
                 code = "redirect_refused"
+            elif exc.code == 403 and exc.headers.get("X-SRM-Switch-Rejected") == "1":
+                code = "switch_token_rejected"
+                message = "SRM 拒绝短时令牌，请核对目标工号与有效期"
             else:
                 code = "http_error"
                 message = {401: "员工身份无效或演示认证已关闭", 403: "当前员工无此操作权限",
@@ -303,11 +336,31 @@ def supplier_detail(client: SrmClient, args):
     return data
 
 
+def audit_logs(client: SrmClient, args):
+    data = fetch_pages(client, "/api/audit-logs", {
+        "page": args.page, "page_size": args.limit, "days": args.days, "action": args.action,
+    })
+    if client.authentication.get("authentication_method") != "switch_token":
+        raise CliError("switch_token_required", "SRM 未确认审计查询使用了有效的短时切换令牌", 403)
+    fields = ("id", "created_at", "user_id", "client_source", "action", "target_type",
+              "target_id", "department_id", "switch_token_id")
+    items = []
+    for row in data["items"]:
+        diff = row.get("changes_json")
+        if not isinstance(diff, dict):
+            raise CliError("invalid_response", "SRM 审计记录缺少字段变更明细")
+        # Audit values can contain both commercial data and arbitrary free text.
+        items.append({**{field: row[field] for field in fields if field in row},
+                      "changed_fields": sorted(diff)})
+    return {"items": items, "total": data["total"], "page": data["page"], "page_size": data["page_size"]}
+
+
 def execute(client: SrmClient, args):
     if args.command == "search-suppliers":
         return fetch_pages(client, "/api/suppliers", {
             "keyword": args.keyword, "supplier_type": args.supplier_type,
-            "stage": args.stage, "grade": args.grade, "page": args.page, "page_size": args.page_size,
+            "sub_category": args.sub_category, "stage": args.stage, "grade": args.grade,
+            "page": args.page, "page_size": args.page_size,
         }, args.all)
     if args.command == "check-inventory":
         return fetch_pages(client, "/api/suppliers/inventory", {
@@ -325,6 +378,8 @@ def execute(client: SrmClient, args):
                 raise CliError("invalid_response", "SRM 看板缺少请求的统计维度")
             data = {**data, "dimension": args.dimension, "distribution": data[f"by_{args.dimension}"]}
         return data
+    if args.command == "audit-logs":
+        return audit_logs(client, args)
     if args.command == "add-supplier-followup":
         payload = {"followup_method": args.method, "content": args.content, "result": args.result}
         for field in ("followup_date", "next_plan", "next_followup_at", "stage_after"):
@@ -333,7 +388,82 @@ def execute(client: SrmClient, args):
         return client.request("POST", f"/api/suppliers/{args.supplier_id}/followups", payload=payload)
     if args.command == "update-supplier-stage":
         return client.request("POST", f"/api/suppliers/{args.supplier_id}/stage", payload={"stage": args.stage})
+    if args.command == "create-supplier":
+        payload = write_fields(args, (*SUPPLIER_FIELDS, "owner_id"))
+        duplicate = client.request("GET", "/api/suppliers/duplicates", {
+            "supplier_name": payload["supplier_name"], "contact_info": payload["contact_info"],
+        })
+        if (not isinstance(duplicate, dict) or not isinstance(duplicate.get("matches"), list)
+                or not isinstance(duplicate.get("restricted_match"), bool)):
+            raise CliError("invalid_response", "SRM 查重响应格式无效，未提交建档")
+        if duplicate["matches"] or duplicate["restricted_match"]:
+            raise CliError("duplicate_supplier", "可能存在重复档案，请核对后再提交", 409)
+        if not args.confirm:
+            return {"confirmation_required": True, "message": "查重未命中，确认档案内容后以 --confirm 提交"}
+        return client.request("POST", "/api/suppliers", payload=payload)
+    if args.command == "edit-supplier":
+        return client.request("PATCH", f"/api/suppliers/{args.supplier_id}", payload=write_fields(args, SUPPLIER_FIELDS))
+    if args.command in {"add-supplier-item", "edit-supplier-item"}:
+        path = f"/api/suppliers/{args.supplier_id}/items"
+        payload = write_fields(args, ITEM_FIELDS)
+        if args.command == "edit-supplier-item":
+            return client.request("PATCH", f"{path}/{args.item_id}", payload=payload)
+        return client.request("POST", path, payload=payload)
     raise CliError("invalid_arguments", "未知命令")
+
+
+def write_fields(args, fields):
+    payload = {field: getattr(args, field) for field in fields if hasattr(args, field)}
+    if not payload:
+        raise CliError("invalid_arguments", "请至少指定一个要保存的字段")
+    return payload
+
+
+def present_catalog_timing(value):
+    if isinstance(value, list):
+        return [present_catalog_timing(row) for row in value]
+    if not isinstance(value, dict):
+        return value
+    result = {key: present_catalog_timing(field) for key, field in value.items()}
+    if result.get("supplier_type") == "服务外包":
+        result.pop("lead_time_days", None)
+    elif "sku_code" in result and "supplier_type" in result:
+        result.pop("completion_time_metric", None)
+    return result
+
+
+def supplier_write_options(command, *, creating=False):
+    command.add_argument("--name", dest="supplier_name", required=creating, type=text_between(1, 200))
+    command.add_argument("--type", dest="supplier_type", required=creating, choices=SUPPLIER_TYPES)
+    category = command.add_mutually_exclusive_group()
+    category.add_argument("--sub-category", type=text_between(1, 100))
+    category.add_argument("--clear-sub-category", dest="sub_category", action="store_const", const=None)
+    command.add_argument("--grade", choices=GRADES)
+    command.add_argument("--stage", choices=REGULAR_STAGES)
+    command.add_argument("--contact-name", required=creating, type=text_between(1, 100))
+    command.add_argument("--contact-info", required=creating, type=text_between(1, 200))
+    command.add_argument("--source-channel", required=creating, choices=SOURCE_CHANNELS)
+    command.add_argument("--lead-time-days", type=integer_between(1, 36500))
+    command.add_argument("--payment-terms", type=text_between(0, 300))
+    command.add_argument("--estimated-annual-amount")
+    command.add_argument("--qualification-expire-at", type=parse_date)
+    command.add_argument("--next-followup-at", type=parse_date)
+    command.add_argument("--remark", type=text_between(0, 10000))
+
+
+def item_write_options(command, *, creating=False):
+    command.add_argument("--supplier-id", type=integer_between(1, MAX_ID), required=True)
+    command.add_argument("--sku", dest="sku_code", required=creating, type=text_between(5, 60))
+    command.add_argument("--name", dest="item_name", required=creating, type=text_between(1, 200))
+    command.add_argument("--spec", type=text_between(0, 300))
+    command.add_argument("--available-stock", type=integer_between(0, MAX_ID))
+    command.add_argument("--moq", type=integer_between(1, MAX_ID))
+    command.add_argument("--lead-time-days", type=integer_between(1, 36500), help="非服务外包的交付时效（天）")
+    metric = command.add_mutually_exclusive_group()
+    metric.add_argument("--completion-time-metric", type=text_between(1, 200), help="仅服务外包，自定义完成时间指标")
+    metric.add_argument("--clear-completion-time-metric", dest="completion_time_metric", action="store_const", const=None)
+    command.add_argument("--unit-cost")
+    command.add_argument("--status", choices=ITEM_STATUSES)
 
 
 def build_parser() -> Parser:
@@ -342,13 +472,15 @@ def build_parser() -> Parser:
                         help="SRM 服务根地址；依次读取 SRM_API_BASE、config.json 或本机 8001")
     common.add_argument("--user-id", default=argparse.SUPPRESS,
                         help="已确认的员工工号/本地 ID；依次读取 SRM_USER_ID、config.json 或演示业务员 EMP008")
+    common.add_argument("--switch-token", default=argparse.SUPPRESS, metavar="TOKEN",
+                        help="SRM 短时切换令牌；优先于 SRM_SWITCH_TOKEN")
     common.add_argument("--timeout", type=parse_timeout, default=argparse.SUPPRESS,
                         help="HTTP 超时秒数，默认 15，最大 120")
     parser = Parser(description="独立 SRM HTTP CLI，所有请求固定使用 ai_skill 来源", parents=[common])
     commands = parser.add_subparsers(dest="command", required=True)
 
-    def command(name: str, help_text: str):
-        return commands.add_parser(name, help=help_text, parents=[common])
+    def command(name: str, help_text: str, **kwargs):
+        return commands.add_parser(name, help=help_text, parents=[common], **kwargs)
 
     def pagination(command_parser):
         command_parser.add_argument("--page", type=integer_between(1, 1000000), default=1)
@@ -357,6 +489,7 @@ def build_parser() -> Parser:
 
     search = command("search-suppliers", "按权限检索供应商")
     search.add_argument("--keyword", type=text_between(1, 200))
+    search.add_argument("--sub-category", type=text_between(1, 100))
     search.add_argument("--type", dest="supplier_type", choices=SUPPLIER_TYPES)
     search.add_argument("--stage", choices=ALL_STAGES)
     search.add_argument("--grade", choices=GRADES)
@@ -386,6 +519,13 @@ def build_parser() -> Parser:
     summary = command("get-supplier-summary", "查询后端授权的看板汇总")
     summary.add_argument("--dimension", choices=("type", "stage", "grade"))
 
+    audit = command("audit-logs", "只读查询授权范围内的审计日志")
+    audit.add_argument("--days", type=integer_between(1, 3650), help="最近 N 个 UTC 自然日，含当天")
+    audit.add_argument("--action", type=text_between(1, 60), help="精确匹配操作类型，例如 update")
+    audit.add_argument("--page", type=integer_between(1, 1000000), default=1)
+    audit.add_argument("--limit", "--page-size", type=integer_between(1, 100), default=20,
+                       help="每页条数，默认 20，最多 100")
+
     followup = command("add-supplier-followup", "追加考察/沟通记录")
     followup.add_argument("--supplier-id", type=integer_between(1, MAX_ID), required=True)
     followup.add_argument("--method", choices=FOLLOWUP_METHODS, required=True)
@@ -399,6 +539,19 @@ def build_parser() -> Parser:
     stage = command("update-supplier-stage", "更新常规合作阶段，禁止冻结停用")
     stage.add_argument("--supplier-id", type=integer_between(1, MAX_ID), required=True)
     stage.add_argument("--stage", choices=REGULAR_STAGES, required=True)
+
+    create = command("create-supplier", "查重新建供应商，提交须显式确认", argument_default=argparse.SUPPRESS)
+    supplier_write_options(create, creating=True)
+    create.add_argument("--owner-id", type=integer_between(1, MAX_ID), default=argparse.SUPPRESS,
+                        help="经授权的采购负责人 ID，仅管理角色可指定")
+    create.add_argument("--confirm", action="store_true", default=False)
+    edit = command("edit-supplier", "按白名单更新供应商基础档案", argument_default=argparse.SUPPRESS)
+    edit.add_argument("--supplier-id", type=integer_between(1, MAX_ID), required=True)
+    supplier_write_options(edit)
+    item_write_options(command("add-supplier-item", "新增供货物料或服务", argument_default=argparse.SUPPRESS), creating=True)
+    edit_item = command("edit-supplier-item", "编辑供货物料或服务", argument_default=argparse.SUPPRESS)
+    item_write_options(edit_item)
+    edit_item.add_argument("--item-id", type=integer_between(1, MAX_ID), required=True)
     return parser
 
 
@@ -422,14 +575,20 @@ def main(argv: list[str] | None = None) -> int:
                 user_id = config.get("default_user_id")
                 if user_id is None:
                     user_id = DEFAULT_DEMO_USER_ID
-        client = SrmClient(api_base, user_id, getattr(args, "timeout", 15.0))
+        switch_token = getattr(args, "switch_token", os.environ.get("SRM_SWITCH_TOKEN"))
+        client = SrmClient(api_base, user_id, getattr(args, "timeout", 15.0), switch_token)
+        client.check_credentials()
         result = execute(client, args)
         if isinstance(result, list):
             result = {"items": result}
-        write_json({**result, "request_user_id": client.user_id}, sys.stdout)
+        output = present_catalog_timing(result)
+        output.pop("authentication_method", None)
+        output.pop("token_id", None)
+        write_json({**output, "request_user_id": client.user_id, **client.authentication}, sys.stdout)
         return 0
     except CliError as exc:
-        write_json(error_json(exc, client.user_id if client is not None else None), sys.stderr)
+        details = error_json(exc, client.user_id if client is not None else None)
+        write_json({**details, **(client.authentication if client else {})}, sys.stderr)
         return 2 if exc.code == "invalid_arguments" else 1
     except BrokenPipeError:
         return 1
