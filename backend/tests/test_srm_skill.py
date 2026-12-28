@@ -72,7 +72,7 @@ def live_srm(tmp_path):
         with app.state.session_factory() as session:
             seed_database(session)
             url.tokens = {user: issue(session, user, "CLI 回归", 15)["token"]
-                          for user in ("EMP002", "EMP003", "EMP004", "EMP005", "EMP006", "EMP010")}
+                          for user in ("EMP002", "EMP003", "EMP004", "EMP005", "EMP006", "EMP010", "EMP011")}
             session.commit()
         yield {"url": url, "app": app,
                "requests": requests, "cwd": tmp_path}
@@ -176,12 +176,32 @@ def test_search_filters_are_encoded_and_sent_without_widening_scope(live_srm):
     assert query["grade"] == "A级核心"
 
 
-def test_search_all_respects_ai_buyer_scope(live_srm):
+def test_v2_cli_multiselect_and_pool_filters(live_srm):
+    url = live_srm["url"]
+    rows = success(run_cli(["search-suppliers", "--pool", "admission", "--type", "原材料,硬件设备",
+                            "--stage", "资质初审", "--stage", "打样评测", "--qualification-status", "valid,expiring",
+                            "--all"], url=url, user="EMP011"))["items"]
+    assert rows and {row["supplier_type"] for row in rows} <= {"原材料", "硬件设备"}
+    assert {row["stage"] for row in rows} <= {"资质初审", "打样评测"}
+    assert {row["qualification_status"] for row in rows} <= {"valid", "expiring"}
+    items = success(run_cli(["check-inventory", "--sku", "SKU-A100", "--pool", "qualified",
+                             "--item-status", "正常供货,紧张预警", "--all"], url=url, user="EMP011"))["items"]
+    assert items and all(row["stage"] == "合格准入" and row["status"] != "暂停供货" for row in items)
+    before = len(live_srm["requests"])
+    assert run_cli(["search-suppliers", "--stage", "初次寻源"], url=url).returncode == 2
+    assert len(live_srm["requests"]) == before
+
+
+def test_search_all_shares_supplier_catalog_with_sensitive_scope(live_srm):
     data = success(run_cli(["search-suppliers", "--all", "--page-size", "7"],
                            url=live_srm["url"], user="EMP004"))
     assert data["items"] and len(data["items"]) == data["total"]
-    assert all(row["owner_id"] == 4 for row in data["items"])
-    assert 2 not in {row["id"] for row in data["items"]}
+    assert data["total"] == 150
+    own = next(row for row in data["items"] if row["id"] == 1)
+    other = next(row for row in data["items"] if row["id"] == 2)
+    assert "contact_info" in own and "unit_cost" in own["items"][0]
+    assert other["owner_id"] == 5
+    assert_masked(other)
 
 
 @pytest.mark.parametrize("selector", [["--code", "SUP-2026-0040"],
@@ -292,12 +312,11 @@ def create_command(*extra):
             "--contact-info", "qiaochuan@example.invalid", "--source-channel", "内部推荐", *extra]
 
 
-@pytest.mark.parametrize("user,owner", [(2, 5), (3, 4), (4, 4), (5, 5)])
+@pytest.mark.parametrize("user,owner", [(2, 2), (3, 3), (4, 4), (5, 5), (6, 6), (11, 11)])
 def test_ai_supplier_and_item_write_matrix_and_diff(live_srm, user, owner):
-    options = [] if user in (4, 5) else ["--owner-id", str(owner)]
     identity = f"EMP{user:03d}"
     url = live_srm["url"]
-    command = create_command(*options)
+    command = create_command()
     assert success(run_cli(command, url=url, user=identity))["confirmation_required"] is True
     assert [request["method"] for request in live_srm["requests"]] == ["GET"]
     supplier = success(run_cli([*command, "--confirm"], url=url, user=identity))
@@ -331,7 +350,7 @@ def test_ai_supplier_and_item_write_matrix_and_diff(live_srm, user, owner):
 
 
 @pytest.mark.parametrize("user,status", [
-    ("EMP006", 403), ("EMP008", 403), ("EMP010", 403),
+    ("EMP008", 403), ("EMP010", 403),
     ("EMP001", 403), ("EMP007", 403), ("EMP009", 403),
 ])
 def test_ai_main_record_and_item_writes_are_forbidden_for_read_and_retired_roles(live_srm, user, status):
@@ -349,23 +368,20 @@ def test_ai_main_record_and_item_writes_are_forbidden_for_read_and_retired_roles
         assert session.scalars(business_audits()).first() is None
 
 
-def test_ai_department_and_buyer_assignment_boundaries(live_srm):
+def test_ai_expert_write_scope_and_web_only_assignment(live_srm):
     url = live_srm["url"]
-    with live_srm["app"].state.session_factory() as session:
-        session.get(Supplier, 3).department_id = "other"
-        session.commit()
     for user, command, status in (
         ("EMP004", create_command("--owner-id", "4", "--confirm"), 403),
         ("EMP004", create_command("--owner-id", "5", "--confirm"), 403),
-        ("EMP004", ["edit-supplier", "--supplier-id", "2", "--remark", "跨人"], 404),
-        ("EMP004", ["add-supplier-item", "--supplier-id", "2", "--sku", "SKU-AI-DENIED", "--name", "跨人"], 404),
-        ("EMP005", ["edit-supplier", "--supplier-id", "1", "--remark", "跨人"], 404),
-        ("EMP005", ["edit-supplier-item", "--supplier-id", "1", "--item-id", "1", "--available-stock", "1"], 404),
-        ("EMP003", ["edit-supplier", "--supplier-id", "3", "--name", "跨部门"], 404),
+        ("EMP004", ["edit-supplier", "--supplier-id", "2", "--remark", "跨人"], 403),
+        ("EMP004", ["add-supplier-item", "--supplier-id", "2", "--sku", "SKU-AI-DENIED", "--name", "跨人"], 403),
+        ("EMP005", ["edit-supplier", "--supplier-id", "1", "--remark", "跨人"], 403),
+        ("EMP005", ["edit-supplier-item", "--supplier-id", "1", "--item-id", "1", "--available-stock", "1"], 403),
+        ("EMP003", create_command("--owner-id", "5", "--confirm"), 403),
     ):
         failure(run_cli(command, url=url, user=user), status=status)
-    row = success(run_cli(create_command("--owner-id", "5", "--confirm"), url=url, user="EMP003"))
-    assert row["owner_id"] == 5 and row["department_id"] == "procurement"
+    row = success(run_cli(["edit-supplier", "--supplier-id", "3", "--remark", "跨部门已审核"], url=url, user="EMP003"))
+    assert row["owner_id"] == 6 and row["department_id"] == "销售部"
     before = len(live_srm["requests"])
     result = run_cli(["edit-supplier", "--supplier-id", "1", "--owner-id", "5"], url=url, user="EMP004")
     assert result.returncode == 2
@@ -420,7 +436,7 @@ def test_switch_token_precedence_and_no_retry(live_srm):
     assert [row["headers"]["x-demo-switch-token"] == token for row in live_srm["requests"]] == [True, False]
 
 
-@pytest.mark.parametrize("user", [None, "EMP004", "EMP005", "EMP006"])
+@pytest.mark.parametrize("user", [None, "EMP004", "EMP005", "EMP006", "EMP011"])
 def test_audit_logs_rejects_unauthorized_roles_without_retry(live_srm, user):
     process = run_cli(["audit-logs"], url=live_srm["url"], user=user)
     failure(process, status=403)
@@ -436,7 +452,7 @@ def test_audit_logs_requires_switch_token_before_request(live_srm):
 
 
 @pytest.mark.parametrize("user,visible_departments", [
-    ("EMP003", {"procurement", "procurement_other"}),
+    ("EMP003", {"procurement", "procurement_other", "other"}),
     ("EMP002", {"procurement", "procurement_other", "other"}),
     ("EMP010", {"procurement", "procurement_other", "other"}),
 ])

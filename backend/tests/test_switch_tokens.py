@@ -173,9 +173,19 @@ def test_switch_writes_are_audited_and_cannot_freeze(client, user):
     assert not any(value in json.dumps(logs) for value in (grant["token"], PIN, "token_hash"))
 
 
-def test_admin_token_and_sales_have_no_attachment_access(client):
-    for auth in (headers("EMP008"), headers("EMP010", issue(client, "EMP010")["token"])):
-        assert client.get(DETAIL + "/attachments/1/download", headers=auth).status_code == 403
+def test_admin_token_reads_attachments_only_after_admission(client):
+    uploaded = client.post(DETAIL + "/attachments", headers=headers("EMP002", source="web"),
+                           files={"file": ("qualification.pdf", b"%PDF-1.4")})
+    assert uploaded.status_code == 201
+    path = f'{DETAIL}/attachments/{uploaded.json()["id"]}/download'
+    admin = headers("EMP010", issue(client, "EMP010")["token"])
+    assert client.get(path, headers=headers("EMP008")).status_code == 403
+    assert client.get(path, headers=admin).content == b"%PDF-1.4"
+    assert client.post(DETAIL + "/attachments", headers=admin,
+                       files={"file": ("extra.pdf", b"%PDF-1.4")}).status_code == 403
+    client.post(DETAIL + "/stage", headers=headers("EMP002", source="web"),
+                json={"stage": "商务议价"}).raise_for_status()
+    assert client.get(path, headers=admin).status_code == 404
 
 
 def test_reentrant_migration_preserves_old_audit(client):

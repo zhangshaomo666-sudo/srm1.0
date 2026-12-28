@@ -3,7 +3,8 @@ export function createApi(employeeCode, signal) {
   async function request(method, path, params, payload, blob = false) {
     const query = new URLSearchParams()
     Object.entries(params || {}).forEach(([key, value]) => {
-      if (value !== '' && value !== null && value !== undefined) query.set(key, String(value))
+      if (Array.isArray(value)) value.forEach(entry => query.append(key, String(entry)))
+      else if (value !== '' && value !== null && value !== undefined) query.set(key, String(value))
     })
     const form = payload instanceof FormData
     const response = await fetch(`/api${path}${query.size ? `?${query}` : ''}`, {

@@ -37,23 +37,35 @@ export async function fetchAllPages(api, path, params = {}) {
   return { items, total: first.total }
 }
 
+export const emptyCatalogFilters = () => ({
+  supplier_type: [], sub_category: [], stage: [], owner_id: [], qualification_status: [], item_status: [],
+})
+
+function values(value) {
+  return Array.isArray(value) ? value : value === undefined || value === null || value === '' ? [] : [value]
+}
+
+export function matchesCatalog(row, filters, stocks) {
+  for (const field of ['supplier_type', 'sub_category', 'stage', 'owner_id', 'qualification_status']) {
+    const selected = values(filters[field])
+    if (selected.length && !selected.some(value => String(value) === String(row[field]))) return false
+  }
+  const statuses = values(filters.item_status)
+  return (!filters.low_stock && !statuses.length) || stocks.some(status =>
+    (!filters.low_stock || status === '紧张预警') && (!statuses.length || statuses.includes(status)))
+}
+
 /** Filter only rows and fields already returned by the authorized API. */
 export function filterSuppliers(items, filters = {}) {
   const keyword = String(filters.keyword || '').trim().toLocaleLowerCase('zh-CN')
   return items.filter(row => {
     if (keyword && ![row.supplier_name, row.supplier_code, row.contact_info]
       .some(value => typeof value === 'string' && value.toLocaleLowerCase('zh-CN').includes(keyword))) return false
-    if (filters.supplier_type && row.supplier_type !== filters.supplier_type) return false
-    if (filters.sub_category && row.sub_category !== filters.sub_category) return false
-    if (filters.low_stock && !row.items?.some(item => item.status === '紧张预警')) return false
-    if (filters.stage && row.stage !== filters.stage) return false
-    if (filters.grade && row.grade !== filters.grade) return false
-    if (filters.owner_id !== '' && filters.owner_id != null && String(row.owner_id) !== String(filters.owner_id)) return false
+    if (!matchesCatalog(row, filters, (row.items || []).map(item => item.status))) return false
+    const grades = values(filters.grade)
+    if (grades.length && !grades.includes(row.grade)) return false
     if (filters.need_support && !row.need_support) return false
     if (filters.overdue && !row.followup_overdue) return false
-    if (filters.qualification_status === 'alert') {
-      if (!['expired', 'expiring'].includes(row.qualification_status)) return false
-    } else if (filters.qualification_status && row.qualification_status !== filters.qualification_status) return false
     return true
   })
 }

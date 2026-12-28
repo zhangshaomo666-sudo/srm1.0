@@ -28,14 +28,15 @@ MAX_CONFIG_BYTES = 64 * 1024
 MAX_ID = 9223372036854775807
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 MAX_ALL_PAGES = 10000
-SUPPLIER_TYPES = ("原材料", "代工生产", "物流仓储", "耗材辅料", "服务外包")
+SUPPLIER_TYPES = ("原材料", "代工生产", "物流仓储", "耗材辅料", "服务外包", "硬件设备")
 GRADES = ("A级核心", "B级常规", "C级备选", "待评估")
-REGULAR_STAGES = ("初次寻源", "资质初审", "打样评测", "商务议价", "合格准入", "观察整改")
+REGULAR_STAGES = ("资质初审", "打样评测", "商务议价", "合格准入", "观察整改")
 ALL_STAGES = (*REGULAR_STAGES, "冻结停用")
 FOLLOWUP_METHODS = ("验厂考察", "样品评测", "线上会议", "商务来访", "电话", "微信", "邮件")
 FOLLOWUP_RESULTS = ("通过", "持续洽谈", "需整改", "待补资料", "准入合格", "暂停合作", "淘汰")
 SOURCE_CHANNELS = ("行业展会", "主动寻源", "内部推荐", "官网询盘", "招标入库", "其他")
 ITEM_STATUSES = ("正常供货", "紧张预警", "暂停供货")
+QUALIFICATION_STATES = ("valid", "expiring", "expired", "missing")
 SUPPLIER_FIELDS = ("supplier_name", "supplier_type", "sub_category", "grade", "stage", "contact_name",
                    "contact_info", "source_channel", "lead_time_days", "payment_terms", "estimated_annual_amount",
                    "qualification_expire_at", "next_followup_at", "remark")
@@ -208,7 +209,7 @@ class SrmClient:
         values = {key: (str(value).lower() if isinstance(value, bool) else value)
                   for key, value in (params or {}).items() if value is not None}
         if values:
-            url += "?" + urlencode(values)
+            url += "?" + urlencode(values, doseq=True)
         headers = {"X-User-Id": self.user_id, "X-Client-Source": "ai_skill", "Accept": "application/json"}
         if self.switch_token:
             headers["X-Demo-Switch-Token"] = self.switch_token
@@ -355,16 +356,21 @@ def audit_logs(client: SrmClient, args):
     return {"items": items, "total": data["total"], "page": data["page"], "page_size": data["page_size"]}
 
 
+def catalog_query(args):
+    return {key: [part for group in value for part in group] if isinstance(value, list) else value
+            for key in ("supplier_type", "sub_category", "stage", "qualification_status", "item_status", "owner_id", "grade", "pool")
+            if (value := getattr(args, key)) is not None}
+
+
 def execute(client: SrmClient, args):
     if args.command == "search-suppliers":
         return fetch_pages(client, "/api/suppliers", {
-            "keyword": args.keyword, "supplier_type": args.supplier_type,
-            "sub_category": args.sub_category, "stage": args.stage, "grade": args.grade,
+            **catalog_query(args), "keyword": args.keyword,
             "page": args.page, "page_size": args.page_size,
         }, args.all)
     if args.command == "check-inventory":
         return fetch_pages(client, "/api/suppliers/inventory", {
-            "sku": args.sku, "keyword": args.keyword, "only_qualified": args.only_qualified,
+            **catalog_query(args), "sku": args.sku, "keyword": args.keyword, "only_qualified": args.only_qualified,
             "page": args.page, "page_size": args.page_size,
         }, args.all)
     if args.command == "get-supplier-detail":
@@ -466,12 +472,33 @@ def item_write_options(command, *, creating=False):
     command.add_argument("--status", choices=ITEM_STATUSES)
 
 
+def catalog_options(command):
+    def many(parse):
+        return lambda value: [parse(part.strip()) for part in value.split(",")]
+
+    def choice(options):
+        def parse(value):
+            if value not in options:
+                raise argparse.ArgumentTypeError(f"可选值：{'、'.join(options)}")
+            return value
+        return parse
+
+    command.add_argument("--type", dest="supplier_type", action="append", type=many(choice(SUPPLIER_TYPES)))
+    command.add_argument("--sub-category", action="append", type=many(text_between(1, 100)))
+    command.add_argument("--stage", action="append", type=many(choice(ALL_STAGES)))
+    command.add_argument("--qualification-status", action="append", type=many(choice(QUALIFICATION_STATES)))
+    command.add_argument("--item-status", action="append", type=many(choice(ITEM_STATUSES)))
+    command.add_argument("--owner-id", action="append", type=many(integer_between(1, MAX_ID)))
+    command.add_argument("--grade", action="append", type=many(choice(GRADES)))
+    command.add_argument("--pool", choices=("admission", "qualified", "risk"))
+
+
 def build_parser() -> Parser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--api-base", default=argparse.SUPPRESS,
                         help="SRM 服务根地址；依次读取 SRM_API_BASE、config.json 或本机 8001")
     common.add_argument("--user-id", default=argparse.SUPPRESS,
-                        help="已确认的员工工号/本地 ID；依次读取 SRM_USER_ID、config.json 或演示业务员 EMP008")
+                        help="已确认的员工工号/本地 ID；依次读取 SRM_USER_ID、config.json 或只读服务身份 EMP008")
     common.add_argument("--switch-token", default=argparse.SUPPRESS, metavar="TOKEN",
                         help="SRM 短时切换令牌；优先于 SRM_SWITCH_TOKEN")
     common.add_argument("--timeout", type=parse_timeout, default=argparse.SUPPRESS,
@@ -489,10 +516,7 @@ def build_parser() -> Parser:
 
     search = command("search-suppliers", "按权限检索供应商")
     search.add_argument("--keyword", type=text_between(1, 200))
-    search.add_argument("--sub-category", type=text_between(1, 100))
-    search.add_argument("--type", dest="supplier_type", choices=SUPPLIER_TYPES)
-    search.add_argument("--stage", choices=ALL_STAGES)
-    search.add_argument("--grade", choices=GRADES)
+    catalog_options(search)
     pagination(search)
 
     inventory = command("check-inventory", "按 SKU 或品名查参考库存与交期")
@@ -505,6 +529,7 @@ def build_parser() -> Parser:
     qualification.add_argument("--all-stages", dest="only_qualified", action="store_false",
                                help="保留所有合作阶段（默认）")
     inventory.set_defaults(only_qualified=False)
+    catalog_options(inventory)
     pagination(inventory)
 
     detail = command("get-supplier-detail", "精确查唯一供应商，最多返回最近五条跟进")
@@ -543,7 +568,7 @@ def build_parser() -> Parser:
     create = command("create-supplier", "查重新建供应商，提交须显式确认", argument_default=argparse.SUPPRESS)
     supplier_write_options(create, creating=True)
     create.add_argument("--owner-id", type=integer_between(1, MAX_ID), default=argparse.SUPPRESS,
-                        help="经授权的采购负责人 ID，仅管理角色可指定")
+                        help=argparse.SUPPRESS)
     create.add_argument("--confirm", action="store_true", default=False)
     edit = command("edit-supplier", "按白名单更新供应商基础档案", argument_default=argparse.SUPPRESS)
     edit.add_argument("--supplier-id", type=integer_between(1, MAX_ID), required=True)

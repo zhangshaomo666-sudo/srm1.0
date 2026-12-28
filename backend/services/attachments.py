@@ -8,8 +8,8 @@ from uuid import uuid4
 from fastapi import HTTPException
 from sqlalchemy import select
 
-from backend.core.rbac import CATALOG_ROLES, can_view, deny
-from backend.models import Role, Supplier, SupplierAttachment
+from backend.core.rbac import CATALOG_ROLES, can_view, deny, sensitive_visible
+from backend.models import Supplier, SupplierAttachment
 from backend.services.audit import record_diff
 from backend.services.serialization import columns
 
@@ -34,11 +34,13 @@ def attachment_data(row):
 
 
 def readable_supplier(session, actor, supplier_id):
-    if actor.user.role in CATALOG_ROLES | {Role.SYSTEM_ADMIN}:
+    if actor.user.role in CATALOG_ROLES:
         deny()
     supplier = session.get(Supplier, supplier_id)
     if supplier is None or not can_view(actor, supplier):
         raise HTTPException(404, "供应商不存在或不可见")
+    if not sensitive_visible(actor, supplier):
+        deny()
     return supplier
 
 

@@ -9,6 +9,7 @@ async (page) => {
   }
   if (await page.getByRole('dialog').count()) await page.getByRole('button', { name: '关闭窗口', exact: true }).last().click()
   await page.getByRole('button', { name: '供应商名录', exact: true }).click()
+  await page.getByRole('button', { name: '准入推进中', exact: true }).click()
   async function readSuppliers(filters = {}) {
     const rows = []
     for (let number = 1; ; number++) {
@@ -28,28 +29,44 @@ async (page) => {
     assert(row, 'Export scope fixture missing')
     return row
   }
-  const stageSample = sample(() => true)
-  const qualificationSample = sample(row => ['expired', 'expiring'].includes(row.qualification_status))
-  const categorySample = sample(row => row.supplier_type === '原材料')
-  const overdueSample = sample(row => row.followup_overdue)
+  const scope = sourceRows.filter(row => ['资质初审', '打样评测', '商务议价'].includes(row.stage))
+  const stageSample = sample(row => scope.includes(row))
+  const qualificationSample = sample(row => scope.includes(row) && ['expired', 'expiring'].includes(row.qualification_status))
+  const categorySample = sample(row => scope.includes(row) && row.supplier_type === '原材料')
+  const overdueSample = sample(row => scope.includes(row) && row.followup_overdue)
   const passed = []
   for (const scenario of [
     { key: 'single-stage', label: '全部供应商', secondary: { stage: stageSample.stage }, branches: [{}] },
-    { key: 'qualification-stage', label: '资质预警', secondary: { stage: qualificationSample.stage }, branches: ['expired', 'expiring'].map(qualification_status => ({ qualification_status })) },
-    { key: 'category-grade', label: '原材料', secondary: { grade: categorySample.grade }, branches: [{ supplier_type: '原材料' }] },
+    { key: 'qualification-stage', label: '临期及过期', secondary: { stage: qualificationSample.stage }, branches: ['expired', 'expiring'].map(qualification_status => ({ qualification_status })) },
+    { key: 'category-grade', label: '原材料', secondary: { grade: [categorySample.grade, categorySample.grade === 'A级核心' ? 'B级常规' : 'A级核心'].join(',') }, branches: [{ supplier_type: '原材料' }] },
     { key: 'overdue-stage', label: '逾期跟进', secondary: { stage: overdueSample.stage }, branches: [{ overdue: 'true' }] },
   ]) {
     const { label, secondary, branches } = scenario
     await page.locator('.directory-filters').getByRole('button', { name: '重置', exact: true }).click()
-    if (label === '原材料') await page.getByLabel('供应类别', { exact: true }).selectOption(label)
-    if (label === '资质预警') await page.getByLabel('资质状态', { exact: true }).selectOption('alert')
+    if (label === '原材料') {
+      await page.locator('summary[aria-label="供应类别"]').click()
+      await page.getByRole('checkbox', { name: label, exact: true }).check()
+    }
+    if (label === '临期及过期') {
+      await page.locator('summary[aria-label="全部资质"]').click()
+      await page.getByRole('checkbox', { name: '即将到期' }).check()
+      await page.getByRole('checkbox', { name: '已过期' }).check()
+    }
     if (label === '逾期跟进') await page.getByLabel('逾期跟进', { exact: true }).check()
     await page.waitForFunction(() => document.querySelector('.supplier-panel .table-wrap[aria-busy="false"]'))
-    if (secondary.stage) await page.getByLabel('合作阶段', { exact: true }).selectOption(secondary.stage)
-    if (secondary.grade) await page.getByLabel('供应商等级', { exact: true }).selectOption(secondary.grade)
+    if (secondary.stage) {
+      await page.locator('summary[aria-label="合作阶段"]').click()
+      await page.getByRole('checkbox', { name: secondary.stage, exact: true }).check()
+    }
+    if (secondary.grade) {
+      const picker = page.locator('summary[aria-label="供应商等级"]')
+      await picker.click()
+      for (const grade of secondary.grade.split(',')) await page.getByRole('checkbox', { name: grade, exact: true }).check()
+      await picker.click()
+    }
     const expected = new Map()
     for (const filter of branches) {
-      for (const row of await readSuppliers({ ...filter, ...secondary })) expected.set(row.supplier_code, row)
+      for (const row of await readSuppliers({ pool: 'admission', ...filter, ...secondary })) expected.set(row.supplier_code, row)
     }
     const downloaded = page.waitForEvent('download')
     await page.getByRole('button', { name: '导出', exact: true }).click()

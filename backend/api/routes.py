@@ -4,14 +4,16 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
-from sqlalchemy import func, or_, select
+from pydantic import StringConstraints, TypeAdapter, ValidationError
+from sqlalchemy import func, select
 from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
 from backend.api.dependencies import ActorDep, SessionDep
-from backend.core.rbac import EDITORS, LEADERS, MANAGERS, require_edit, require_role
-from backend.models import AuditLog, Grade, Role, Stage, SupplierType, User
+from backend.core.rbac import AUDIT_ROLES, EDITORS, FOLLOWUP_ROLES, MANAGERS, require_edit, require_role
+from backend.models import AuditLog, Grade, ItemStatus, Role, SupplierType, Stage, User
 from backend.models.entities import utc_now
+from backend.models.enums import QualificationStatus, SUPPLIER_POOLS
 from backend.schemas import AssignmentChange, FollowupCreate, ItemCreate, ItemUpdate, StageChange, SupplierCreate, SupplierUpdate
 from backend.services import suppliers as service
 from backend.services import attachments
@@ -23,18 +25,35 @@ Page = Annotated[int, Query(ge=1, le=1000000)]
 PageSize = Annotated[int, Query(ge=1, le=100)]
 EntityId = Annotated[int, Query(ge=1, le=9223372036854775807)]
 PathId = Annotated[int, Path(ge=1, le=9223372036854775807)]
+Multi = Annotated[list[str] | None, Query()]
+FILTER_TYPES = {
+    "supplier_type": SupplierType, "stage": Stage, "qualification_status": QualificationStatus,
+    "item_status": ItemStatus, "owner_id": EntityId, "grade": Grade,
+    "sub_category": Annotated[str, StringConstraints(min_length=1, max_length=100)],
+}
+FILTER_ADAPTERS = {key: TypeAdapter(list[value]) for key, value in FILTER_TYPES.items()}
 
 
 def supplier_filters(
     keyword: Annotated[str | None, Query(min_length=1, max_length=200)] = None,
-    supplier_type: SupplierType | None = None, stage: Stage | None = None,
-    grade: Grade | None = None, owner_id: EntityId | None = None,
+    supplier_type: Multi = None, sub_category: Multi = None, stage: Multi = None,
+    qualification_status: Multi = None, item_status: Multi = None, owner_id: Multi = None,
+    grade: Multi = None, pool: Literal["admission", "qualified", "risk"] | None = None,
     need_support: bool | None = None, overdue: bool | None = None,
-    qualification_status: Literal["expired", "expiring", "valid", "missing"] | None = None,
-    sub_category: Annotated[str | None, Query(min_length=1, max_length=100)] = None,
     low_stock: bool | None = None,
 ):
-    return locals()
+    filters = locals()
+    for field, adapter in FILTER_ADAPTERS.items():
+        raw = filters[field]
+        if raw is not None:
+            parts = list(dict.fromkeys(part.strip() for value in raw for part in value.split(",")))
+            if len(parts) > 100 or not all(parts):
+                raise HTTPException(422, f"无效的筛选条件：{field}")
+            try:
+                filters[field] = adapter.validate_python(parts)
+            except ValidationError:
+                raise HTTPException(422, f"无效的筛选条件：{field}") from None
+    return filters
 
 
 Filters = Annotated[dict, Depends(supplier_filters)]
@@ -46,17 +65,19 @@ def editor_actor(actor: ActorDep):
 
 
 def stage_actor(actor: ActorDep):
-    require_role(actor, EDITORS | LEADERS)
+    require_role(actor, EDITORS)
     return actor
 
 
 def assignment_actor(actor: ActorDep):
     require_role(actor, MANAGERS)
+    if actor.client_source != "web":
+        raise HTTPException(403, "仅网页端可分派供应商")
     return actor
 
 
 def followup_actor(actor: ActorDep):
-    require_role(actor, EDITORS | LEADERS | {Role.PRESALES_SUPPORT})
+    require_role(actor, FOLLOWUP_ROLES)
     return actor
 
 
@@ -70,12 +91,10 @@ FollowupDep = Annotated[object, Depends(followup_actor)]
 def users(session: SessionDep, actor: ActorDep):
     current = actor.user
     statement = select(User).where(User.is_active.is_(True))
-    if current.role == Role.DEPARTMENT_MANAGER:
-        statement = statement.where(or_(User.department_id == current.department_id, User.role == Role.PRESALES_SUPPORT))
-    elif current.role == Role.BUYER:
-        statement = statement.where(or_(User.id == current.id, User.role == Role.PRESALES_SUPPORT))
-    elif current.role not in LEADERS:
+    if current.role in {Role.SALESPERSON, Role.MARKETING}:
         statement = statement.where(User.id == current.id)
+    else:
+        statement = statement.where(User.role.in_(EDITORS | {Role.SYSTEM_ADMIN}))
     return [columns(user) for user in session.scalars(statement.order_by(User.id))]
 
 
@@ -85,18 +104,15 @@ def suppliers(session: SessionDep, actor: ActorDep, filters: Filters, page: Page
 
 
 @router.get("/suppliers/inventory")
-def inventory(session: SessionDep, actor: ActorDep,
+def inventory(session: SessionDep, actor: ActorDep, filters: Filters,
               sku: Annotated[str | None, Query(min_length=1, max_length=80)] = None,
-              keyword: Annotated[str | None, Query(min_length=1, max_length=200)] = None,
-              only_qualified: bool = False, page: Page = 1, page_size: PageSize = 20, low_stock: bool = False):
-    return service.inventory(session, actor, sku, keyword, only_qualified, page, page_size, low_stock)
+              only_qualified: bool = False, page: Page = 1, page_size: PageSize = 20):
+    return service.inventory(session, actor, filters, sku, only_qualified, page, page_size)
 
 
 @router.get("/suppliers/inventory/export")
-def inventory_export(session: SessionDep, actor: ActorDep,
-                     keyword: Annotated[str | None, Query(min_length=1, max_length=200)] = None,
-                     low_stock: bool = False):
-    return Response(export_inventory_csv(session, actor, keyword, low_stock), media_type="text/csv; charset=utf-8",
+def inventory_export(session: SessionDep, actor: ActorDep, filters: Filters):
+    return Response(export_inventory_csv(session, actor, filters), media_type="text/csv; charset=utf-8",
                     headers={"Content-Disposition": 'attachment; filename="supplier-inventory.csv"'})
 
 
@@ -220,27 +236,21 @@ def audit_logs(
     session: SessionDep, actor: ActorDep, page: Page = 1, page_size: PageSize = 20,
     days: Annotated[int | None, Query(ge=1, le=3650)] = None,
     action: Annotated[str | None, Query(min_length=1, max_length=60)] = None,
+    user_id: Annotated[int | None, Query(ge=1, le=9223372036854775807)] = None,
 ):
-    audit_roles = {Role.COMPANY_LEADER, Role.DEPARTMENT_MANAGER, Role.SYSTEM_ADMIN}
+    require_role(actor, AUDIT_ROLES)
     if actor.client_source == "ai_skill":
-        require_role(actor, audit_roles)
         if actor.switch_token_id is None:
             raise HTTPException(403, "查询审计日志需要有效的 SRM 短时切换令牌")
-    else:
-        require_role(actor, audit_roles | LEADERS)
     stmt = select(AuditLog)
-    if actor.user.role == Role.DEPARTMENT_MANAGER:
-        departments = [actor.user.department_id]
-        if actor.user.department_id == "procurement":
-            # Retain the historical department snapshot when the demo teams merge.
-            departments.append("procurement_other")
-        stmt = stmt.where(AuditLog.department_id.in_(departments))
     if days is not None:
         today = datetime.combine(utc_now().date(), time.min)
         stmt = stmt.where(AuditLog.created_at >= today - timedelta(days=days - 1),
                           AuditLog.created_at < today + timedelta(days=1))
     if action is not None:
         stmt = stmt.where(AuditLog.action == action)
+    if user_id is not None:
+        stmt = stmt.where(AuditLog.user_id == user_id)
     total = session.scalar(select(func.count()).select_from(stmt.subquery()))
     rows = session.scalars(stmt.order_by(AuditLog.id.desc()).offset((page - 1) * page_size).limit(page_size))
     return {"items": [columns(row) for row in rows], "total": total, "page": page, "page_size": page_size}

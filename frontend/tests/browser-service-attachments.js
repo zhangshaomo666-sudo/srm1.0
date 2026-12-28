@@ -8,11 +8,13 @@ async (page) => {
   assert(guard.headers()['x-srm-test-database'] === 'ephemeral', 'Disposable database required')
   const work = page.getByRole('navigation', { name: '供应商工作区' })
   const tab = name => work.getByRole('button', { name, exact: true })
+  const admission = page.getByRole('navigation', { name: '供应商板块' }).getByRole('button', { name: '准入推进中' })
   if (await page.getByRole('button', { name: '关闭窗口', exact: true }).count()) {
     await page.getByRole('button', { name: '关闭窗口', exact: true }).last().click()
   }
   await account.selectOption('EMP003')
   await tab('供应商名录').click()
+  await admission.click()
   await page.getByRole('button', { name: '新建', exact: true }).click()
   const form = page.getByRole('dialog', { name: '新建供应商' })
   const supplierName = '验收峤川合规咨询' + Date.now()
@@ -23,8 +25,8 @@ async (page) => {
   await categoryPicker.selectOption('服务外包')
   await subCategory.waitFor()
   assert((await subCategory.locator('option').allTextContents()).join('|') ===
-    '请选择二级分类|法务外包|财务外包|IT外包|人力资源外包|咨询服务|自定义填写…', 'Service subcategory choices missing')
-  await subCategory.selectOption('法务外包')
+    '请选择二级分类|法务外包|财务外包|IT外包|人力资源外包|咨询服务|知识产权|自定义填写…', 'Service subcategory choices missing')
+  await subCategory.selectOption('知识产权')
   await categoryPicker.selectOption('原材料')
   await subCategory.waitFor({ state: 'hidden' })
   await categoryPicker.selectOption('服务外包')
@@ -66,7 +68,7 @@ async (page) => {
   const attachments = await (await page.request.get(new URL('/api/suppliers/' + supplier.id + '/attachments', page.url()).href,
     { headers: headers('EMP003') })).json()
   const downloadPath = '/api/suppliers/' + supplier.id + '/attachments/' + attachments.items[0].id + '/download'
-  for (const [user, status] of [['EMP006', 200], ['EMP008', 403], ['EMP009', 401], ['EMP010', 403]]) {
+  for (const [user, status] of [['EMP006', 403], ['EMP008', 403], ['EMP009', 401], ['EMP010', 404]]) {
     const denied = await page.request.get(new URL(downloadPath, page.url()).href, { headers: headers(user) })
     assert(denied.status() === status, user + ' attachment permission mismatch')
   }
@@ -98,10 +100,13 @@ async (page) => {
   await editForm.waitFor({ state: 'hidden' })
   await drawer.locator('.supplier-hero').getByText(revisedCategory, { exact: true }).waitFor()
   const revoked = await page.request.get(new URL(downloadPath, page.url()).href, { headers: headers('EMP006') })
-  assert(revoked.status() === 404, 'Support can download after the case was closed')
+  assert(revoked.status() === 403, 'Peer expert can download an attachment')
   await drawer.getByRole('button', { name: '关闭窗口', exact: true }).click()
-  await page.getByLabel('供应类别', { exact: true }).selectOption('服务外包')
-  await page.getByLabel('二级分类', { exact: true }).selectOption(revisedCategory)
+  await page.locator('summary[aria-label="供应类别"]').click()
+  await page.getByRole('checkbox', { name: '服务外包', exact: true }).check()
+  await page.locator('summary[aria-label="二级分类"]').click()
+  await page.getByRole('checkbox', { name: revisedCategory, exact: true }).check()
+  await page.locator('summary[aria-label="二级分类"]').click()
   const serviceRow = page.getByRole('row').filter({ hasText: supplierName })
   await serviceRow.getByText(revisedCategory, { exact: true }).waitFor()
   assert((await serviceRow.innerText()).includes('项服务'), 'Service count uses material terminology')
@@ -125,14 +130,19 @@ async (page) => {
   await page.locator('.audit-diff').getByText('文件名', { exact: true }).waitFor()
 
   await tab('供应商名录').click()
+  await admission.click()
   await page.locator('.directory-filters').getByRole('button', { name: '重置', exact: true }).click()
   for (const [type, tabName, entity, code, timing, cost] of [
+    ['硬件设备', '设备目录', '设备', '设备编码', '专项交期', '采购底价'],
     ['原材料', '供货目录', '物料', '物料编码', '专项交期', '采购底价'],
     ['耗材辅料', '供货目录', '物料', '物料编码', '专项交期', '采购底价'],
     ['代工生产', '产品与产能', '产品', '产品编码', '交付周期', '加工/采购底价'],
     ['物流仓储', '服务与路线', '服务', '服务/路线编码', '参考时效', '协议底价'],
   ]) {
-    await page.getByLabel('供应类别', { exact: true }).selectOption(type)
+    await page.locator('.directory-filters').getByRole('button', { name: '重置', exact: true }).click()
+    await page.locator('summary[aria-label="供应类别"]').click()
+    await page.getByRole('checkbox', { name: type, exact: true }).check()
+    await page.locator('summary[aria-label="供应类别"]').click()
     const row = page.locator('.supplier-table tbody tr').first()
     await row.getByText(type, { exact: true }).waitFor()
     assert((await row.innerText()).includes('项' + entity), type + ' count uses the wrong wording')

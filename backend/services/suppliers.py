@@ -6,14 +6,15 @@ import re
 import unicodedata
 
 from fastapi import HTTPException
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import selectinload
 
 from backend.core.rbac import (
-    CATALOG_ROLES, EDITORS, LEADERS, MANAGERS, can_view, deny, require_edit,
+    CATALOG_ROLES, EDITORS, EXPERTS, FOLLOWUP_ROLES, LEADERS, MANAGERS, can_view, deny, require_edit,
     require_followup, require_role, require_stage, sensitive_visible, supplier_scope,
 )
 from backend.models import Grade, ItemStatus, Role, Stage, Supplier, SupplierFollowup, SupplierItem, SupplierType, User
+from backend.models.enums import SUPPLIER_POOLS
 from backend.services.audit import audit
 from backend.services.serialization import columns, item_data, json_value, qualification_status, supplier_data
 
@@ -28,21 +29,28 @@ def get_supplier(session, actor, supplier_id):
     return supplier
 
 
+def recent_supplier_order():
+    return func.coalesce(Supplier.last_followup_at, Supplier.created_at).desc(), Supplier.id.desc()
+
+
 def filtered_query(actor, filters):
     stmt = select(Supplier).where(supplier_scope(actor))
-    for key in ("supplier_type", "sub_category", "stage", "grade", "owner_id", "need_support"):
-        if filters.get(key) is not None:
-            # Catalog readers cannot infer hidden ownership/support via filters.
-            if actor.user.role in CATALOG_ROLES and key in {"owner_id", "need_support"}:
-                deny("当前身份不能按内部字段筛选")
-            stmt = stmt.where(getattr(Supplier, key) == filters[key])
+    if actor.user.role in CATALOG_ROLES and (filters.get("owner_id") or filters.get("need_support") is not None):
+        deny("当前身份不能按内部字段筛选")
+    for key in ("supplier_type", "sub_category", "stage", "owner_id", "grade"):
+        if values := filters.get(key):
+            stmt = stmt.where(getattr(Supplier, key).in_(values))
+    if pool := filters.get("pool"):
+        stmt = stmt.where(Supplier.stage.in_(SUPPLIER_POOLS[pool]))
+    if filters.get("need_support") is not None:
+        stmt = stmt.where(Supplier.need_support == filters["need_support"])
     keyword = filters.get("keyword")
     if keyword:
         conditions = [Supplier.supplier_name.contains(keyword, autoescape=True),
                       Supplier.supplier_code.contains(keyword, autoescape=True)]
-        if actor.user.role in LEADERS | {Role.DEPARTMENT_MANAGER}:
+        if actor.user.role in LEADERS | {Role.SYSTEM_ADMIN}:
             conditions.append(Supplier.contact_info.contains(keyword, autoescape=True))
-        elif actor.user.role == Role.BUYER:
+        elif actor.user.role in EXPERTS:
             conditions.append((Supplier.owner_id == actor.user.id) & Supplier.contact_info.contains(keyword, autoescape=True))
         stmt = stmt.where(or_(*conditions))
     today = date.today()
@@ -58,39 +66,50 @@ def filtered_query(actor, filters):
             "valid": expiry > today + timedelta(days=30),
             "missing": expiry.is_(None),
         }
-        stmt = stmt.where(conditions[status])
-    if filters.get("low_stock"):
-        stmt = stmt.where(Supplier.items.any(SupplierItem.status == ItemStatus.TIGHT))
+        stmt = stmt.where(or_(*(conditions[value] for value in status)))
+    item_conditions = item_status_conditions(filters)
+    if item_conditions:
+        stmt = stmt.where(Supplier.items.any(and_(*item_conditions)))
     return stmt
 
 
 def list_suppliers(session, actor, filters, page, page_size):
     stmt = filtered_query(actor, filters)
     total = session.scalar(select(func.count()).select_from(stmt.subquery()))
-    rows = session.scalars(stmt.options(selectinload(Supplier.items)).order_by(Supplier.id).offset(
+    rows = session.scalars(stmt.options(selectinload(Supplier.items)).order_by(*recent_supplier_order()).offset(
         (page - 1) * page_size).limit(page_size)).all()
     return {"items": [supplier_data(actor, row) for row in rows], "total": total,
             "page": page, "page_size": page_size}
 
 
-def inventory_query(actor, sku=None, keyword=None, only_qualified=False, low_stock=False):
-    stmt = select(SupplierItem, Supplier).join(Supplier, SupplierItem.supplier_id == Supplier.id).where(supplier_scope(actor))
+def item_status_conditions(filters):
+    conditions = []
+    if statuses := filters.get("item_status"):
+        conditions.append(SupplierItem.status.in_(statuses))
+    if filters.get("low_stock"):
+        conditions.append(SupplierItem.status == ItemStatus.TIGHT)
+    return conditions
+
+
+def inventory_query(actor, filters, sku=None, only_qualified=False):
+    scope = filtered_query(actor, {**filters, "keyword": None, "item_status": None, "low_stock": False})
+    stmt = select(SupplierItem, Supplier).join(Supplier).where(
+        Supplier.id.in_(scope.with_only_columns(Supplier.id)), *item_status_conditions(filters),
+    )
     if sku:
         stmt = stmt.where(SupplierItem.sku_code == sku)
-    if keyword:
+    if keyword := filters.get("keyword"):
         stmt = stmt.where(or_(*(column.contains(keyword, autoescape=True) for column in (
             SupplierItem.item_name, SupplierItem.sku_code, SupplierItem.spec,
             Supplier.supplier_name, Supplier.supplier_code,
         ))))
     if only_qualified:
         stmt = stmt.where(Supplier.stage == Stage.QUALIFIED, SupplierItem.status != ItemStatus.PAUSED)
-    if low_stock:
-        stmt = stmt.where(SupplierItem.status == ItemStatus.TIGHT)
-    return stmt.order_by(SupplierItem.id)
+    return stmt.order_by(*recent_supplier_order(), SupplierItem.id)
 
 
-def inventory(session, actor, sku, keyword, only_qualified, page, page_size, low_stock=False):
-    stmt = inventory_query(actor, sku, keyword, only_qualified, low_stock)
+def inventory(session, actor, filters, sku, only_qualified, page, page_size):
+    stmt = inventory_query(actor, filters, sku, only_qualified)
     total = session.scalar(select(func.count()).select_from(stmt.subquery()))
     rows = session.execute(stmt.offset((page - 1) * page_size).limit(page_size)).all()
     return {"items": [item_data(actor, supplier, item, inventory=True) for item, supplier in rows],
@@ -98,7 +117,7 @@ def inventory(session, actor, sku, keyword, only_qualified, page, page_size, low
 
 
 def summary(session, actor, filters):
-    require_role(actor, LEADERS | {Role.DEPARTMENT_MANAGER})
+    require_role(actor, LEADERS | {Role.SYSTEM_ADMIN})
     rows = session.scalars(filtered_query(actor, filters).options(selectinload(Supplier.items))).all()
     def grouped(field):
         result = {}
@@ -174,40 +193,35 @@ def check_duplicate_write(session, name=None, contact=None, exclude_id=None):
         raise HTTPException(409, "供应商名称或联系方式已存在，请联系采购负责人核对")
 
 
-def validate_owner(session, actor, owner_id, collaborator_ids):
+def validate_owner(session, owner_id, collaborator_ids):
     owner = session.get(User, owner_id)
-    if owner is None or not owner.is_active or owner.role not in {Role.BUYER, Role.DEPARTMENT_MANAGER}:
-        raise HTTPException(422, "负责人必须为有效采购人员")
-    if actor.user.role == Role.BUYER and (owner_id != actor.user.id or collaborator_ids):
-        deny("采购专员仅可创建本人负责的供应商")
-    if actor.user.role == Role.DEPARTMENT_MANAGER and owner.department_id != actor.user.department_id:
-        deny("采购负责人仅可在本部门分配")
+    if owner is None or not owner.is_active or owner.role not in EDITORS:
+        raise HTTPException(422, "负责人必须为启用的总负责人或 AI 专家")
     for collaborator_id in collaborator_ids:
         user = session.get(User, collaborator_id)
-        if user is None or not user.is_active or user.role != Role.BUYER or collaborator_id == owner_id:
-            raise HTTPException(422, "协作人必须为负责人以外的有效采购专员")
-        if actor.user.role == Role.DEPARTMENT_MANAGER and user.department_id != actor.user.department_id:
-            deny("采购负责人仅可在本部门分配")
+        if user is None or not user.is_active or user.role not in EXPERTS or collaborator_id == owner_id:
+            raise HTTPException(422, "协作人必须为负责人以外的有效 AI 专家")
     return owner
 
 
-def validate_support(session, values):
+def validate_support(session, values, *, assignee_changed=True):
     if values.get("need_support") and not (values.get("support_detail") or "").strip():
         raise HTTPException(422, "需要支持时必须填写支持说明")
     assignee_id = values.get("support_assignee_id")
-    if assignee_id is not None:
+    if assignee_changed and assignee_id is not None:
         user = session.get(User, assignee_id)
-        if user is None or not user.is_active or user.role != Role.PRESALES_SUPPORT:
-            raise HTTPException(422, "支持人必须为有效评审/技术支持人员")
+        if user is None or not user.is_active or user.role not in EXPERTS:
+            raise HTTPException(422, "支持人必须为启用的 AI 专家")
 
 
 def create_supplier(session, actor, payload):
     require_role(actor, EDITORS)
     data = payload.model_dump()
-    if actor.user.role == Role.BUYER and (data["owner_id"] is not None or data["collaborator_ids"]):
-        deny("采购专员建档时由系统设为本人负责，不可指定负责人或协作人")
+    assigns_personnel = data["owner_id"] is not None or data["collaborator_ids"] or data["support_assignee_id"] is not None
+    if assigns_personnel and (actor.user.role not in MANAGERS or actor.client_source != "web"):
+        deny("当前身份只能建档至本人，分派须由总负责人在网页端操作")
     owner_id = data.pop("owner_id") or actor.user.id
-    owner = validate_owner(session, actor, owner_id, data["collaborator_ids"])
+    owner = validate_owner(session, owner_id, data["collaborator_ids"])
     validate_support(session, data)
     validate_sub_category(data["supplier_type"], data["sub_category"])
     check_duplicate_write(session, data["supplier_name"], data["contact_info"])
@@ -239,7 +253,10 @@ def update_supplier(session, actor, supplier_id, payload):
     if supplier_type != SupplierType.OUTSOURCING and "supplier_type" in data:
         data.setdefault("sub_category", None)
     validate_sub_category(supplier_type, data.get("sub_category", row.sub_category))
-    validate_support(session, {**columns(row), **data})
+    assignee_changed = data.get("support_assignee_id", row.support_assignee_id) != row.support_assignee_id
+    if assignee_changed and (actor.user.role not in MANAGERS or actor.client_source != "web"):
+        deny("仅总负责人可在网页端指派支持人员")
+    validate_support(session, {**columns(row), **data}, assignee_changed=assignee_changed)
     before = columns(row)
     for key, value in data.items():
         setattr(row, key, value)
@@ -254,7 +271,7 @@ def validate_sub_category(supplier_type, sub_category):
 
 
 def change_stage(session, actor, supplier_id, payload):
-    require_role(actor, EDITORS | LEADERS)
+    require_role(actor, EDITORS)
     row = get_supplier(session, actor, supplier_id)
     require_stage(actor, row, payload.stage)
     before = columns(row)
@@ -266,8 +283,10 @@ def change_stage(session, actor, supplier_id, payload):
 
 def assign_supplier(session, actor, supplier_id, payload):
     require_role(actor, MANAGERS)
+    if actor.client_source != "web":
+        deny("仅网页端可分派供应商")
     row = get_supplier(session, actor, supplier_id)
-    owner = validate_owner(session, actor, payload.owner_id, payload.collaborator_ids)
+    owner = validate_owner(session, payload.owner_id, payload.collaborator_ids)
     before = columns(row)
     row.owner_id, row.department_id = owner.id, owner.department_id
     row.collaborator_ids = payload.collaborator_ids
@@ -277,7 +296,7 @@ def assign_supplier(session, actor, supplier_id, payload):
 
 
 def add_followup(session, actor, supplier_id, payload):
-    require_role(actor, LEADERS | EDITORS | {Role.PRESALES_SUPPORT})
+    require_role(actor, FOLLOWUP_ROLES)
     supplier = get_supplier(session, actor, supplier_id)
     require_followup(actor, supplier)
     if payload.stage_after is not None:

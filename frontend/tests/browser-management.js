@@ -11,6 +11,7 @@ async (page) => {
     await ready
   }
   await page.getByRole('button', { name: '供应商名录', exact: true }).click()
+  await page.getByRole('button', { name: '准入推进中', exact: true }).click()
   await page.waitForFunction(() => document.querySelector('.supplier-panel .table-wrap[aria-busy="false"]'))
   await page.getByLabel('搜索供应商').fill('前端验收材料供应商')
   await page.waitForFunction(() => [...document.querySelectorAll('.supplier-table tbody tr')].length > 0 && [...document.querySelectorAll('.supplier-table tbody tr')].every(row => row.textContent.includes('前端验收材料供应商')))
@@ -20,9 +21,13 @@ async (page) => {
   const assignment = drawer.locator('form').filter({ has: page.getByRole('heading', { name: '负责人转派' }) })
   await assignment.getByLabel('采购负责').selectOption('5')
   await assignment.getByRole('button', { name: '保存转派' }).click()
-  await drawer.getByText('采购员乙', { exact: true }).waitFor()
+  await assignment.waitFor({ state: 'hidden' })
+  await drawer.locator('.detail-grid dd').filter({ hasText: /^AI专家 · 庞$/ }).waitFor()
   await drawer.getByRole('button', { name: '冻结停用', exact: true }).click()
   await drawer.getByRole('button', { name: '确认冻结', exact: true }).click()
   await drawer.locator('.badge').filter({ hasText: /^冻结停用$/ }).waitFor()
+  if (await page.getByRole('button', { name: '风险与停用池', exact: true }).getAttribute('aria-current') !== 'page') throw new Error('Freeze did not move the board')
+  if (await page.getByRole('button', { name: '供应商名录', exact: true }).getAttribute('aria-current') !== 'page') throw new Error('Freeze lost the active directory')
+  await drawer.getByRole('button', { name: '关闭窗口', exact: true }).click()
   return { passed: ['owner reassignment', 'confirmed soft freeze'] }
 }

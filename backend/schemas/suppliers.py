@@ -37,7 +37,7 @@ class SupplierCreate(WriteModel):
     supplier_type: SupplierType
     sub_category: SubCategory | None = None
     grade: Grade = Grade("待评估")
-    stage: Stage = Stage("初次寻源")
+    stage: Stage = Stage.QUALIFICATION_REVIEW
     contact_name: Annotated[str, Field(min_length=1, max_length=100)]
     contact_info: Annotated[str, Field(min_length=1, max_length=200)]
     owner_id: PositiveId | None = None

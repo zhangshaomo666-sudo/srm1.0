@@ -82,15 +82,15 @@ const ids = result => result.map(row => row.id)
 
 await check('left category and qualification scopes compose with detailed conditions', () => {
   assert.deepEqual(ids(filterSuppliers(suppliers, { stage: '合格准入' })), [3])
-  assert.deepEqual(ids(filterSuppliers(suppliers, { qualification_status: 'alert' })), [1, 2])
+  assert.deepEqual(ids(filterSuppliers(suppliers, { qualification_status: ['expiring', 'expired'] })), [1, 2])
   assert.deepEqual(ids(filterSuppliers(suppliers, {
     supplier_type: '原材料', stage: '合格准入', grade: 'A级核心', owner_id: '7',
   })), [3])
   assert.deepEqual(ids(filterSuppliers(suppliers, {
-    qualification_status: 'alert', stage: '商务议价', grade: 'B级常规', owner_id: '8',
+    qualification_status: ['expiring', 'expired'], stage: '商务议价', grade: 'B级常规', owner_id: '8',
   })), [2])
   assert.deepEqual(ids(filterSuppliers(suppliers, {
-    qualification_status: 'alert', stage: '合格准入',
+    qualification_status: ['expiring', 'expired'], stage: '合格准入',
   })), [])
 })
 

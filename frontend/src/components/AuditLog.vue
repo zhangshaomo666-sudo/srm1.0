@@ -1,6 +1,6 @@
 <script setup>
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { personName as cleanPersonName } from '../lib/domain.js'
+import { accountLabel } from '../lib/domain.js'
 
 const props = defineProps({
   api: { type: Object, required: true },
@@ -13,10 +13,11 @@ const rows = ref([])
 const total = ref(0)
 const page = ref(1)
 const pageSize = ref(10)
+const operatorId = ref('')
 const loading = ref(false)
 const error = ref('')
 const expanded = ref(new Set())
-const allowedRoles = new Set(['decision_maker', 'company_leader', 'department_manager', 'system_admin'])
+const allowedRoles = new Set(['company_leader', 'system_admin'])
 const allowed = computed(() => allowedRoles.has(props.user?.role))
 const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
 const pageStart = computed(() => total.value ? (page.value - 1) * pageSize.value + 1 : 0)
@@ -48,7 +49,7 @@ const fieldNames = {
 
 function personName(id) {
   const person = props.users.find((entry) => entry.id === id)
-  return person ? cleanPersonName(props.users, id) : `员工 ${id}`
+  return person ? accountLabel(person) : `员工 ${id}`
 }
 
 function formatTime(value) {
@@ -95,7 +96,9 @@ async function fetchLogs() {
   }
   loading.value = true
   try {
-    const response = await props.api.get('/audit-logs', { page: page.value, page_size: pageSize.value })
+    const response = await props.api.get('/audit-logs', {
+      page: page.value, page_size: pageSize.value, user_id: operatorId.value || undefined,
+    })
     if (disposed || version !== requestVersion) return
     total.value = response.total
     if (page.value > pageCount.value) {
@@ -118,7 +121,7 @@ function movePage(value) {
   fetchLogs()
 }
 
-function changePageSize() {
+function resetPage() {
   page.value = 1
   fetchLogs()
 }
@@ -136,7 +139,13 @@ onBeforeUnmount(() => { disposed = true; requestVersion += 1 })
   <section class="panel audit-panel" aria-labelledby="audit-heading" :aria-busy="loading">
     <header class="panel-header audit-heading">
       <div><h2 id="audit-heading" class="panel-title">审计日志</h2></div>
-      <button v-if="allowed" type="button" class="btn btn-ghost" :disabled="loading" @click="fetchLogs">刷新</button>
+      <div v-if="allowed" class="audit-tools">
+        <select v-model="operatorId" aria-label="审计操作人" @change="resetPage">
+          <option value="">全部操作人</option>
+          <option v-for="person in users" :key="person.id" :value="person.id">{{ accountLabel(person) }}</option>
+        </select>
+        <button type="button" class="btn btn-ghost" :disabled="loading" @click="fetchLogs">刷新</button>
+      </div>
     </header>
     <div v-if="!allowed" class="empty-state">无审计访问权限</div>
     <div v-else-if="error" class="error-banner audit-error" role="alert"><span>{{ error }}</span><button type="button" class="btn btn-ghost" @click="fetchLogs">重试</button></div>
@@ -173,7 +182,7 @@ onBeforeUnmount(() => { disposed = true; requestVersion += 1 })
       <footer class="pagination audit-pagination">
         <span class="audit-range">共 {{ total }} 条 · 当前 {{ pageStart }}–{{ pageEnd }} 条</span>
         <div class="audit-page-controls">
-          <label class="audit-page-size"><span>每页</span><select v-model.number="pageSize" aria-label="审计每页条数" @change="changePageSize"><option :value="10">10 条</option><option :value="20">20 条</option><option :value="50">50 条</option></select></label>
+          <label class="audit-page-size"><span>每页</span><select v-model.number="pageSize" aria-label="审计每页条数" @change="resetPage"><option :value="10">10 条</option><option :value="20">20 条</option><option :value="50">50 条</option></select></label>
           <button type="button" class="btn btn-ghost" :disabled="page <= 1 || loading" @click="movePage(page - 1)">上一页</button>
           <span class="audit-page-number" aria-live="polite">{{ page }} / {{ pageCount }}</span>
           <button type="button" class="btn btn-ghost" :disabled="page >= pageCount || loading" @click="movePage(page + 1)">下一页</button>
@@ -185,7 +194,9 @@ onBeforeUnmount(() => { disposed = true; requestVersion += 1 })
 
 <style scoped>
 .audit-panel { overflow: hidden; border-radius: 8px; }
-.audit-heading { align-items: center; padding: 10px 14px; min-height: 42px; }
+.audit-heading { align-items: center; flex-wrap: wrap; padding: 10px 14px; min-height: 42px; }
+.audit-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.audit-tools select { font-size: 13px; max-width: 100%; }
 .audit-caption { margin: 0; color: var(--text-secondary); font-size: 12px; line-height: 1.4; }
 .audit-error { margin: 4px 14px 14px; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .audit-loading, .audit-empty { min-height: 220px; }
@@ -198,7 +209,7 @@ onBeforeUnmount(() => { disposed = true; requestVersion += 1 })
 .audit-time { color: var(--text-secondary); white-space: nowrap; font-variant-numeric: tabular-nums; font-size: 12px; }
 .audit-target-id { margin-left: 7px; color: var(--text-muted); font-variant-numeric: tabular-nums; font-size: 12px; }
 .audit-summary { max-width: 260px; }
-.audit-summary > span { display: block; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--text-secondary); }
+.audit-summary > span { display: block; max-width: 260px; overflow-wrap: anywhere; font-size: 12px; color: var(--text-secondary); }
 .audit-ai { background: var(--surface-secondary); color: var(--text-secondary); border-color: var(--border); }
 .audit-control { width: 86px; text-align: right; }
 .audit-expand-button { display: inline-flex; align-items: center; gap: 6px; border: 0; background: transparent; color: var(--primary); font: inherit; font-size: 12px; cursor: pointer; padding: 4px 2px; white-space: nowrap; }

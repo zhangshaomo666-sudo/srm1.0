@@ -8,6 +8,7 @@ class Role(str, Enum):
     COMPANY_LEADER = "company_leader"
     DEPARTMENT_MANAGER = "department_manager"
     BUYER = "buyer"
+    AI_EXPERT = "ai_expert"
     PRESALES_SUPPORT = "presales_support"
     SALESPERSON = "salesperson"
     MARKETING = "marketing"
@@ -20,6 +21,13 @@ class SupplierType(str, Enum):
     LOGISTICS = "物流仓储"
     CONSUMABLES = "耗材辅料"
     OUTSOURCING = "服务外包"
+    HARDWARE = "硬件设备"
+
+
+class Department(str, Enum):
+    PRESIDENT_OFFICE = "总裁办"
+    MARKETING = "市场部"
+    SALES = "销售部"
 
 
 class Grade(str, Enum):
@@ -30,13 +38,26 @@ class Grade(str, Enum):
 
 
 class Stage(str, Enum):
-    INITIAL_SOURCING = "初次寻源"
     QUALIFICATION_REVIEW = "资质初审"
     SAMPLE_TESTING = "打样评测"
     NEGOTIATION = "商务议价"
     QUALIFIED = "合格准入"
     RECTIFICATION = "观察整改"
     FROZEN = "冻结停用"
+
+
+SUPPLIER_POOLS = {
+    "admission": (Stage.QUALIFICATION_REVIEW, Stage.SAMPLE_TESTING, Stage.NEGOTIATION),
+    "qualified": (Stage.QUALIFIED,),
+    "risk": (Stage.RECTIFICATION, Stage.FROZEN),
+}
+
+
+class QualificationStatus(str, Enum):
+    VALID = "valid"
+    EXPIRING = "expiring"
+    EXPIRED = "expired"
+    MISSING = "missing"
 
 
 class SourceChannel(str, Enum):

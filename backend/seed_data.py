@@ -1,8 +1,7 @@
 """Idempotent, fictional SRM fixtures with stable business codes.
 
 Run ``python -m backend.seed_data`` from the repository root. Dates are relative
-to today on the first insert. Scheme B updates legacy assignments once and
-fills missing service categories; ordinary replays preserve business edits.
+to today on the first insert. The startup migration updates existing personnel; ordinary replays preserve business edits.
 """
 
 from argparse import ArgumentParser
@@ -14,24 +13,15 @@ from pathlib import Path
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from backend.core.organization import PERSONNEL, RETIRED_CODES, SKILL_IDENTITY
 from backend.models import (
     AuditLog, FollowupMethod, FollowupResult, Grade, ItemStatus,
-    Role, SourceChannel, Stage, Supplier, SupplierFollowup, SupplierItem,
+    SourceChannel, Stage, Supplier, SupplierFollowup, SupplierItem,
     SupplierType, User,
 )
 
 
-DEMO_USERS = (
-    (2, "EMP002", "林总经理", "总经理", Role.COMPANY_LEADER, "company"),
-    (3, "EMP003", "周采购总监", "采购总监", Role.DEPARTMENT_MANAGER, "procurement"),
-    (4, "EMP004", "采购员甲", "采购专员", Role.BUYER, "procurement"),
-    (5, "EMP005", "采购员乙", "采购专员", Role.BUYER, "procurement"),
-    (6, "EMP006", "质检支持", "质检工程师", Role.PRESALES_SUPPORT, "quality"),
-    (8, "EMP008", "一线业务员", "一线业务员", Role.SALESPERSON, "sales"),
-    (10, "EMP010", "系统管理员", "IT运维", Role.SYSTEM_ADMIN, "it"),
-)
-RETIRED_CODES = ("EMP001", "EMP007", "EMP009")
-SERVICE_SUB_CATEGORIES = ("法务外包", "财务外包", "IT外包", "人力资源外包", "咨询服务")
+SERVICE_SUB_CATEGORIES = ("法务外包", "财务外包", "IT外包", "人力资源外包", "咨询服务", "知识产权")
 RECLASSIFIED = {
     33: SupplierType.OEM, 34: SupplierType.LOGISTICS, 35: SupplierType.CONSUMABLES,
     36: SupplierType.OEM, 37: SupplierType.CONSUMABLES, 38: SupplierType.RAW_MATERIAL,
@@ -48,6 +38,8 @@ ORIGINAL_SUPPLIER_COUNT = 40
 SEED_SUPPLIER_COUNT = 150
 
 CATEGORY_SKUS = {
+    SupplierType.HARDWARE: (("SKU-H610", "推理工作站", "支持双 GPU"),
+                            ("SKU-H620", "机架式服务器", "2U 冗余电源")),
     SupplierType.RAW_MATERIAL: (("SKU-R110", "冷轧钢板", "SPCC 1.2mm"),
                                 ("SKU-R120", "铝合金型材", "6063-T5 40×40mm")),
     SupplierType.OEM: (("SKU-P210", "机加工支架", "CNC 阳极氧化"),
@@ -71,6 +63,7 @@ COMPANY_TRADES = {
     SupplierType.LOGISTICS: "物流仓储",
     SupplierType.CONSUMABLES: "工业辅料",
     SupplierType.OUTSOURCING: "运营服务",
+    SupplierType.HARDWARE: "硬件设备",
 }
 ANCHOR_NAMES = {
     1: "华东恒瑞原料有限公司",
@@ -89,11 +82,11 @@ FOLLOWUP_NOTES = (
 
 
 def fixture_owner(number):
-    return (4, 5, 3)[(number - 1) % 3]
+    return ("EMP004", "EMP005", "EMP006", "EMP011")[(number - 1) % 4]
 
 
 def fixture_collaborators(number):
-    return {1: [5], 2: [4]}.get(number, [])
+    return {1: ["EMP005"], 2: ["EMP004"]}.get(number, [])
 
 
 def fixture_name(number, supplier_type):
@@ -104,58 +97,18 @@ def fixture_name(number, supplier_type):
 
 def initialize_people(session):
     users = {user.employee_code: user for user in session.scalars(select(User))}
-    legacy = users.get("EMP005") is not None and users["EMP005"].department_id == "procurement_other"
-    if legacy:
-        users["EMP005"].department_id = "procurement"
-    for identity, code, name, title, role, department in DEMO_USERS:
-        user = users.get(code)
-        if user is None:
-            user = User(id=identity, employee_code=code, name=name, job_title=title,
-                        role=role, department_id=department, is_active=True)
+    occupied_ids = {user.id for user in users.values()}
+    for identity, code, name, title, role, department in (*PERSONNEL, SKILL_IDENTITY):
+        if code not in users:
+            user = User(id=identity if identity not in occupied_ids else None, employee_code=code,
+                        name=name, job_title=title, role=role, department_id=department.value, is_active=True)
             session.add(user)
             users[code] = user
-        elif user.name == f"{name}（演示）":
-            user.name = name
     for code in RETIRED_CODES:
         if code in users:
             users[code].is_active = False
     session.flush()
-    return users, legacy
-
-
-def migrate_assignments(session, users, seeded_supplier_numbers):
-    retired = {users[code].id for code in RETIRED_CODES if code in users}
-    old_support = users.get("EMP007")
-    for supplier in session.scalars(select(Supplier)):
-        number = seeded_supplier_numbers.get(supplier.id)
-        if number is not None:
-            supplier.owner_id = fixture_owner(number)
-            supplier.department_id = "procurement"
-            supplier.collaborator_ids = fixture_collaborators(number)
-            category = RECLASSIFIED.get(number)
-            # Preserve custom classifications and names entered since v1.0.
-            if (category and supplier.supplier_type == SupplierType.OUTSOURCING
-                    and not (supplier.sub_category or "").strip()
-                    and supplier.supplier_name == fixture_name(number, SupplierType.OUTSOURCING)):
-                supplier.supplier_type = category
-                supplier.supplier_name = fixture_name(number, category)
-                if number == 45:
-                    old_specs = CATEGORY_SKUS[SupplierType.OUTSOURCING]
-                    replacements = {old[0]: (old[1:], new[1:]) for old, new in zip(old_specs, CATEGORY_SKUS[category])}
-                    for item in supplier.items:
-                        if item.sku_code in replacements:
-                            previous, revised = replacements[item.sku_code]
-                            if (item.item_name, item.spec) == previous:
-                                item.item_name, item.spec = revised
-        if supplier.owner_id in retired:
-            supplier.owner_id = users["EMP003"].id
-            supplier.department_id = "procurement"
-        if supplier.department_id == "procurement_other" and supplier.owner_id == users["EMP005"].id:
-            supplier.department_id = "procurement"
-        if retired.intersection(supplier.collaborator_ids or []):
-            supplier.collaborator_ids = [identity for identity in supplier.collaborator_ids if identity not in retired]
-        if old_support and supplier.support_assignee_id == old_support.id:
-            supplier.support_assignee_id = users["EMP006"].id
+    return users
 
 
 def backfill_service_categories(session):
@@ -168,10 +121,10 @@ def backfill_service_categories(session):
 
 
 def seed_database(session: Session, *, base_date: date | None = None) -> None:
-    """Apply Scheme B and add missing fixtures without recreating the database."""
+    """Add v2 fixtures without overwriting existing suppliers or audit history."""
     today = base_date or date.today()
     now = datetime.combine(today, time(8, 0))
-    users, legacy = initialize_people(session)
+    users = initialize_people(session)
 
     categories = list(SupplierType)
     grades = list(Grade)
@@ -192,13 +145,10 @@ def seed_database(session: Session, *, base_date: date | None = None) -> None:
         SupplierFollowup.supplier_id.in_(existing_ids), SupplierFollowup.seed_key.is_not(None),
     )))
     seeded_supplier_ids = {supplier_id for supplier_id, _ in existing_followups}
-    if legacy:
-        migrate_assignments(session, users, {row.id: number for number, code in enumerate(codes, 1)
-                                            if (row := existing_suppliers.get(code)) and row.id in seeded_supplier_ids})
     stage_counts = Counter()
     for number, code in enumerate(codes, 1):
         supplier = existing_suppliers.get(code)
-        owner_id = fixture_owner(number)
+        owner = users[fixture_owner(number)]
         needs_support = number == 1 or number % 5 == 0
         if number <= ORIGINAL_SUPPLIER_COUNT:
             supplier_type = categories[(number - 1) // 8]
@@ -221,6 +171,9 @@ def seed_database(session: Session, *, base_date: date | None = None) -> None:
                 and supplier.id not in seeded_supplier_ids and supplier.supplier_name != name):
             # A supplier created before the fixture expansion may already use this code.
             continue
+        if supplier is not None and supplier.supplier_type != supplier_type:
+            # A changed catalog may use a different SKU convention.
+            sku_specs = ()
         followup_offset = 2 + number % 19
         if number % 5 == 1 and stage != Stage.FROZEN:
             followup_offset = -1 - number // 5 % 7
@@ -235,15 +188,15 @@ def seed_database(session: Session, *, base_date: date | None = None) -> None:
                 grade=grades[(number - 1) % len(grades)], stage=stage,
                 contact_name=f"{CONTACT_SURNAMES[region_index]}{CONTACT_GIVEN_NAMES[stem_index]}",
                 contact_info=f"138****{(2 if number == 39 else number):04d}; vendor{(2 if number == 39 else number):02d}@example.invalid",
-                owner_id=owner_id, collaborator_ids=fixture_collaborators(number),
-                department_id="procurement", source_channel=channels[(number - 1) % len(channels)],
+                owner_id=owner.id, collaborator_ids=[users[code].id for code in fixture_collaborators(number)],
+                department_id=owner.department_id, source_channel=channels[(number - 1) % len(channels)],
                 lead_time_days=None if supplier_type == SupplierType.OUTSOURCING else 3 + number % 12,
                 payment_terms=f"月结{30 if number % 2 else 60}天",
                 estimated_annual_amount=Decimal(number * 12).quantize(Decimal("0.01")),
                 qualification_expire_at=today + timedelta(days=expiry_offset),
                 need_support=needs_support,
                 support_detail="请复核质量体系及合同条款" if needs_support else None,
-                support_assignee_id=6 if needs_support else None,
+                support_assignee_id=users["EMP006"].id if needs_support else None,
                 last_followup_at=now - timedelta(days=2 + number % 3),
                 next_followup_at=next_date,
                 remark="批量订单按季度复核报价及交期。",
@@ -278,7 +231,7 @@ def seed_database(session: Session, *, base_date: date | None = None) -> None:
                 continue
             latest = position == 4
             session.add(SupplierFollowup(
-                supplier_id=supplier.id, operator_id=owner_id,
+                supplier_id=supplier.id, operator_id=supplier.owner_id,
                 followup_date=now - timedelta(days=days_ago),
                 followup_method=methods[(number + position - 2) % len(methods)],
                 content=FOLLOWUP_NOTES[position - 1] + ("已提交质量或法务评审。" if latest and needs_support else ""),

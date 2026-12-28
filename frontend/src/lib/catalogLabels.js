@@ -4,6 +4,9 @@ const materials = {
 }
 
 const catalogs = {
+  硬件设备: {
+    ...materials, tab: '设备目录', entity: '设备', code: '设备编码', name: '设备名称', spec: '型号规格',
+  },
   代工生产: {
     tab: '产品与产能', entity: '产品', code: '产品编码', name: '产品名称', spec: '工艺与规格',
     stock: '参考产能/备货', moq: '最小起订量', timing: '交付周期', cost: '加工/采购底价',

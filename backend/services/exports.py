@@ -5,9 +5,8 @@ import io
 import re
 
 from backend.core.rbac import LEADERS, require_role
-from backend.models import Role, Supplier
 from backend.services.serialization import item_data, supplier_data
-from backend.services.suppliers import filtered_query, inventory_query
+from backend.services.suppliers import filtered_query, inventory_query, recent_supplier_order
 
 
 def safe_cell(value):
@@ -29,8 +28,8 @@ def encode_csv(fieldnames, rows):
 
 
 def export_csv(session, actor, filters):
-    require_role(actor, LEADERS | {Role.DEPARTMENT_MANAGER})
-    rows = session.scalars(filtered_query(actor, filters).order_by(Supplier.id))
+    require_role(actor, LEADERS)
+    rows = session.scalars(filtered_query(actor, filters).order_by(*recent_supplier_order()))
     fieldnames = ["id", "supplier_code", "supplier_name", "supplier_type", "sub_category", "grade", "stage",
                   "contact_name", "contact_info", "owner_id", "source_channel", "lead_time_days", "payment_terms",
                   "estimated_annual_amount", "qualification_expire_at", "qualification_status", "need_support",
@@ -38,9 +37,9 @@ def export_csv(session, actor, filters):
     return encode_csv(fieldnames, (supplier_data(actor, row, with_items=False) for row in rows))
 
 
-def export_inventory_csv(session, actor, keyword, low_stock):
-    require_role(actor, LEADERS | {Role.DEPARTMENT_MANAGER})
-    rows = session.execute(inventory_query(actor, keyword=keyword, low_stock=low_stock))
+def export_inventory_csv(session, actor, filters):
+    require_role(actor, LEADERS)
+    rows = session.execute(inventory_query(actor, filters))
     fieldnames = ["supplier_code", "supplier_name", "supplier_type", "sub_category", "sku_code", "item_name",
                   "spec", "available_stock", "moq", "lead_time_days", "completion_time_metric", "unit_cost", "status"]
     return encode_csv(fieldnames, (item_data(actor, supplier, item, inventory=True) for item, supplier in rows))

@@ -8,6 +8,7 @@ async (page) => {
   if (await cancel.count()) await cancel.click()
   await page.getByLabel('账号菜单').selectOption('EMP004')
   await page.getByRole('button', { name: '供应商名录', exact: true }).click()
+  await page.getByRole('button', { name: '准入推进中', exact: true }).click()
   await page.waitForFunction(() => document.querySelector('.supplier-panel .table-wrap[aria-busy="false"]'))
   await page.getByRole('button', { name: '新建', exact: true }).click()
   const form = page.getByRole('dialog', { name: '新建供应商' })

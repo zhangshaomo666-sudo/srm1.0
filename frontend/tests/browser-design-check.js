@@ -25,7 +25,8 @@ async (page) => {
       await page.getByRole('heading', { name: '审计日志', exact: true }).first().waitFor()
       return
     }
-    const directoryButton = page.getByRole('button', { name: '供应商名录', exact: true })
+    await page.getByRole('button', { name: '供应商名录', exact: true }).click()
+    const directoryButton = page.getByRole('button', { name: '准入推进中', exact: true })
     if (await directoryButton.count()) await directoryButton.click()
     await page.locator('.supplier-table tbody tr').first().waitFor()
     await page.waitForFunction(() => document.querySelector('.table-wrap[aria-busy="false"]'))
@@ -68,9 +69,9 @@ async (page) => {
         sidebar: rect('.sidebar')?.width,
         topbar: rect('.topbar')?.height,
         navHeight: rect('.module-entry')?.height,
-        filterHeights: nodes('.directory-filters > select, .directory-filters > button, .directory-filters > label, .directory-filters .search-field').filter(visible)
+        filterHeights: nodes('.directory-filters > select, .directory-filters > details > summary, .directory-filters > button, .directory-filters > label, .directory-filters .search-field').filter(visible)
           .map(element => ({ element: element.tagName, height: element.getBoundingClientRect().height })),
-        filterTops: nodes('.directory-filters > select, .directory-filters > button, .directory-filters > label, .directory-filters .search-field').filter(visible)
+        filterTops: nodes('.directory-filters > select, .directory-filters > details > summary, .directory-filters > button, .directory-filters > label, .directory-filters .search-field').filter(visible)
           .map(element => Math.round(element.getBoundingClientRect().top)),
         primaryActions: nodes('.supplier-panel-heading .btn-primary').filter(visible).length,
         rowHeights: nodes('.supplier-table tbody tr').map(element => element.getBoundingClientRect().height),
@@ -113,8 +114,8 @@ async (page) => {
       Math.abs(image.width / image.height - image.naturalWidth / image.naturalHeight) < .15 && image.src.includes('tsingwin-logo')), 'Official logo is missing or distorted')
     assert(await sidebar.getByRole('button').allTextContents().then(labels => labels.join('').trim()) === '供应商管理', 'Sidebar must have only one module')
     const tabs = page.getByRole('navigation', { name: '供应商工作区' })
-    assert((await tabs.getByRole('button').allTextContents()).join('|') === '供应总览|供应商名录|供货与库存台账|预警总览|审计日志', 'Workspace tabs missing')
-    results.push('official TsingWin logo, one module and five workspace tabs')
+    assert((await tabs.getByRole('button').allTextContents()).join('|') === '供应商名录|供货与库存台账|供应商总览|审计日志', 'Workspace tabs missing')
+    results.push('official TsingWin logo, one module and two navigation levels')
     for (const width of [1280, 1366, 1440]) {
       await page.setViewportSize({ width, height: 900 })
       assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 2), 'Page overflows at notebook width')
@@ -135,6 +136,53 @@ async (page) => {
     results.push('single-row KPIs, compact filter controls and 42–44px supplier rows')
     results.push('no gradients, glass, page shadows, decorative KPI icons or oversized corners')
 
+    const amount = '123456789012345.5'
+    await page.route('**/api/suppliers/summary', async route => {
+      const response = await route.fetch()
+      const summary = await response.json()
+      await route.fulfill({ response, json: { ...summary, estimated_annual_amount: amount } })
+    })
+    const button = name => page.getByRole('button', { name, exact: true })
+    await button('供应商总览').click()
+    await button('刷新').click()
+    const amountCard = page.locator('.amount-card')
+    await amountCard.getByText('123,456,789,012,345.5', { exact: true }).waitFor()
+    for (const width of [390, 1280, 1366, 1440, 1920]) {
+      await page.setViewportSize({ width, height: 900 })
+      assert(await amountCard.evaluate(card => {
+        const value = card.querySelector('.kpi-value')
+        const bounds = card.getBoundingClientRect()
+        const [number, unit] = [...value.children].map(element => {
+          const range = document.createRange()
+          range.selectNodeContents(element)
+          return range.getBoundingClientRect()
+        })
+        return value.scrollWidth <= value.clientWidth + 1 && number.left >= bounds.left &&
+          number.right <= unit.left && unit.right <= bounds.right && unit.height < 24
+      }), `Annual amount or unit clipped at ${width}px`)
+    }
+    const colors = await page.locator('.distribution-legend i').evaluateAll(nodes => nodes.map(node => getComputedStyle(node).backgroundColor))
+    assert(colors.length === 6 && new Set(colors).size === 6, 'Supply legend needs six distinct colors')
+    assert(await page.getByRole('list', { name: '供应结构图例' }).getByText('硬件设备', { exact: true }).isVisible(), 'Missing hardware legend')
+    await page.unroute('**/api/suppliers/summary')
+    await button('供应商名录').click()
+    for (const width of [390, 1280, 1920]) {
+      await page.setViewportSize({ width, height: 900 })
+      const dropdown = page.locator('summary[aria-label="负责人"]')
+      await dropdown.click()
+      const panel = page.getByRole('group', { name: '负责人', exact: true })
+      assert(await panel.evaluate(element => {
+        const rect = element.getBoundingClientRect()
+        const first = element.querySelector('label').getBoundingClientRect()
+        return rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight &&
+          element.contains(document.elementFromPoint(first.left + 8, first.top + first.height / 2))
+      }), `Owner dropdown clipped or obscured at ${width}px`)
+      await page.keyboard.press('Escape')
+    }
+    results.push('large annual amount and unit, distinct chart legend, unclipped dropdowns')
+
+    await page.getByRole('button', { name: '合格供应商池', exact: true }).click()
+    await page.getByLabel('搜索供应商', { exact: true }).fill('SUP-2026-0001')
     await page.getByRole('button', { name: '详情', exact: true }).first().click()
     let drawer = page.getByRole('dialog', { name: '供应商详情' })
     await drawer.getByRole('tab', { name: '供货目录' }).click()
@@ -148,8 +196,11 @@ async (page) => {
     assert(await drawer.getByRole('columnheader', { name: '采购底价', exact: true }).count() === 1, 'Procurement cost visibility changed')
     results.push('inventory numeric alignment, tabular figures and compact row density')
 
-    await ready('EMP008')
-    for (const name of ['新建', '导出', '编辑']) assert(await page.getByRole('button', { name, exact: true }).count() === 0, `Sales action exposed: ${name}`)
+    await ready('EMP005')
+    assert(await page.getByRole('button', { name: '导出', exact: true }).count() === 0, 'Expert export exposed')
+    await page.getByRole('button', { name: '合格供应商池', exact: true }).click()
+    await page.getByLabel('搜索供应商', { exact: true }).fill('SUP-2026-0001')
+    assert(await page.getByRole('button', { name: '编辑', exact: true }).count() === 0, 'Peer record is editable')
     assert(await page.getByText('预估年采额', { exact: true }).count() === 0, 'Sales annual amount exposed')
     await page.getByRole('button', { name: '详情', exact: true }).first().click()
     drawer = page.getByRole('dialog', { name: '供应商详情' })

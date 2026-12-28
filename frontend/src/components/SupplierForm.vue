@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import OverlayPanel from './OverlayPanel.vue'
 import AttachmentPicker from './AttachmentPicker.vue'
 import { uploadAttachments } from '../lib/attachments.js'
-import { TYPES, GRADES, STAGES, SOURCES, SERVICE_SUB_CATEGORIES, canEdit, canAssign, accountLabel } from '../lib/domain.js'
+import { TYPES, GRADES, STAGES, SOURCES, SERVICE_SUB_CATEGORIES, canCreate, canEdit, canAssign, isLeadership, isExpert, accountLabel } from '../lib/domain.js'
 
 const props = defineProps({ supplier: { type: Object, default: null }, user: Object, users: { type: Array, default: () => [] }, api: Object })
 const emit = defineEmits(['close', 'saved'])
@@ -17,13 +17,11 @@ const error = ref(''), busy = ref(false), checking = ref(false), duplicates = re
 let baseline = {}, alive = true
 onBeforeUnmount(() => { alive = false })
 const editing = computed(() => Boolean(props.supplier?.id))
-const allowed = computed(() => editing.value ? canEdit(props.user, props.supplier) : ['company_leader', 'department_manager', 'buyer'].includes(props.user?.role))
-const assignmentAllowed = computed(() => editing.value ? canAssign(props.user, props.supplier) : ['company_leader', 'department_manager'].includes(props.user?.role))
-const purchaserOptions = computed(() => props.users.filter(user => user.is_active !== false && ['buyer', 'department_manager'].includes(user.role)
-  && (props.user?.role !== 'buyer' || user.id === props.user.id)
-  && (props.user?.role !== 'department_manager' || user.department_id === props.user.department_id)))
-const collaboratorOptions = computed(() => purchaserOptions.value.filter(user => user.role === 'buyer' && user.id !== Number(form.owner_id)))
-const supportOptions = computed(() => props.users.filter(user => user.is_active !== false && user.role === 'presales_support'))
+const allowed = computed(() => editing.value ? canEdit(props.user, props.supplier) : canCreate(props.user))
+const assignmentAllowed = computed(() => editing.value ? canAssign(props.user, props.supplier) : isLeadership(props.user))
+const purchaserOptions = computed(() => props.users.filter(canCreate))
+const supportOptions = computed(() => props.users.filter(isExpert))
+const collaboratorOptions = computed(() => supportOptions.value.filter(user => user.id !== Number(form.owner_id)))
 const regularStages = computed(() => STAGES.filter(stage => stage !== '冻结停用'))
 
 watch(() => props.supplier, value => {
@@ -31,7 +29,7 @@ watch(() => props.supplier, value => {
   Object.assign(form, {
     supplier_name: original.supplier_name || '', supplier_type: original.supplier_type || TYPES[0],
     sub_category: original.sub_category || '',
-    grade: original.grade || '待评估', stage: original.stage || '初次寻源',
+    grade: original.grade || '待评估', stage: original.stage || '资质初审',
     contact_name: original.contact_name || '', contact_info: original.contact_info || '',
     owner_id: original.owner_id || purchaserOptions.value[0]?.id || props.user?.id,
     collaborator_ids: [...(original.collaborator_ids || [])], source_channel: original.source_channel || SOURCES[0],
@@ -59,9 +57,10 @@ function buildPayload() {
     lead_time_days: form.supplier_type === '服务外包' || form.lead_time_days === '' ? null : Number(form.lead_time_days),
     payment_terms: nullableText(form.payment_terms), estimated_annual_amount: form.estimated_annual_amount === '' ? null : String(form.estimated_annual_amount),
     qualification_expire_at: form.qualification_expire_at || null, need_support: Boolean(form.need_support),
-    support_detail: nullableText(form.support_detail), support_assignee_id: form.support_assignee_id ? Number(form.support_assignee_id) : null,
+    support_detail: nullableText(form.support_detail),
     next_followup_at: form.next_followup_at || null, remark: nullableText(form.remark),
   }
+  if (assignmentAllowed.value) data.support_assignee_id = form.support_assignee_id ? Number(form.support_assignee_id) : null
   if (!editing.value && assignmentAllowed.value) {
     data.owner_id = Number(form.owner_id)
     data.collaborator_ids = [...form.collaborator_ids]
@@ -73,7 +72,7 @@ function validate(data) {
   if (data.lead_time_days !== null && (!Number.isInteger(data.lead_time_days) || data.lead_time_days <= 0 || data.lead_time_days > 36500)) throw new Error('交期应为 1–36500 的整数')
   if (data.estimated_annual_amount !== null && !/^\d{1,14}(\.\d{1,2})?$/.test(data.estimated_annual_amount)) throw new Error('年采金额应为非负数，最多两位小数')
   if (data.need_support && !data.support_detail) throw new Error('需要支持时请填写支持事项')
-  if (!editing.value && assignmentAllowed.value && !purchaserOptions.value.some(user => user.id === data.owner_id)) throw new Error('请选择有效采购负责人')
+  if (!editing.value && assignmentAllowed.value && !purchaserOptions.value.some(user => user.id === data.owner_id)) throw new Error('请选择有效负责人')
 }
 async function save() {
   if (!allowed.value || busy.value) return
@@ -145,7 +144,7 @@ async function save() {
             <label class="field">联系人 <span class="required">*</span><input v-model="form.contact_name" name="contact_name" maxlength="100" required placeholder="姓名 / 职务"></label>
             <label class="field">联系方式 <span class="required">*</span><input v-model="form.contact_info" name="contact_info" maxlength="200" required placeholder="电话、微信或邮箱"></label>
             <label v-if="!editing && assignmentAllowed" class="field">采购负责人 <span class="required">*</span><select v-model="form.owner_id" name="owner_id" required><option v-for="person in purchaserOptions" :key="person.id" :value="person.id">{{ accountLabel(person) }}</option></select></label>
-            <div v-if="!editing && assignmentAllowed" class="field span-2"><span>协作采购</span><div class="choice-list"><label v-for="person in collaboratorOptions" :key="person.id" class="checkbox-label"><input v-model="form.collaborator_ids" type="checkbox" :value="person.id">{{ accountLabel(person) }}</label><span v-if="!collaboratorOptions.length" class="muted">暂无可选人员</span></div></div>
+            <div v-if="!editing && assignmentAllowed" class="field span-2"><span>协作人员</span><div class="choice-list"><label v-for="person in collaboratorOptions" :key="person.id" class="checkbox-label"><input v-model="form.collaborator_ids" type="checkbox" :value="person.id">{{ accountLabel(person) }}</label><span v-if="!collaboratorOptions.length" class="muted">暂无可选人员</span></div></div>
           </div>
           <h3 class="section-title">合作条件</h3>
           <div class="form-grid">
@@ -159,7 +158,7 @@ async function save() {
           <div class="form-grid">
             <label class="checkbox-label span-2"><input v-model="form.need_support" type="checkbox" name="need_support">需要内部支持</label>
             <label v-if="form.need_support" class="field span-2">支持事项 <span class="required">*</span><textarea v-model="form.support_detail" name="support_detail" :required="form.need_support" maxlength="10000" rows="2" placeholder="填写待评审或协助事项"></textarea></label>
-            <label v-if="form.need_support" class="field span-2">支持人员<select v-model="form.support_assignee_id" name="support_assignee_id"><option value="">待指派</option><option v-for="person in supportOptions" :key="person.id" :value="person.id">{{ accountLabel(person) }}</option></select></label>
+            <label v-if="form.need_support && assignmentAllowed" class="field span-2">支持人员<select v-model="form.support_assignee_id" name="support_assignee_id"><option value="">待指派</option><option v-for="person in supportOptions" :key="person.id" :value="person.id">{{ accountLabel(person) }}</option></select></label>
             <label class="field span-2">内部备注<textarea v-model="form.remark" name="remark" rows="2" maxlength="10000" placeholder="报价、风险或验厂备注"></textarea></label>
           </div>
           <template v-if="!editing">

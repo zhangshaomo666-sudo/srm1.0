@@ -4,7 +4,7 @@ from enum import Enum
 
 from sqlalchemy import inspect
 
-from backend.core.rbac import redact_followup, redact_item, redact_supplier
+from backend.core.rbac import CATALOG_ROLES, redact_followup, redact_item, redact_supplier
 from backend.models.enums import SupplierType
 
 
@@ -45,7 +45,11 @@ def item_data(actor, supplier, item, *, inventory=False):
         data["completion_time_metric"] = None
     if inventory:
         data.update(supplier_code=supplier.supplier_code, supplier_name=supplier.supplier_name,
-                    stage=json_value(supplier.stage), sub_category=supplier.sub_category)
+                    stage=json_value(supplier.stage), sub_category=supplier.sub_category,
+                    qualification_status=qualification_status(supplier.qualification_expire_at),
+                    created_at=json_value(supplier.created_at), last_followup_at=json_value(supplier.last_followup_at))
+        if actor.user.role not in CATALOG_ROLES:
+            data["owner_id"] = supplier.owner_id
     return redact_item(actor, supplier, data)
 
 

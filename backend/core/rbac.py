@@ -3,9 +3,8 @@
 from dataclasses import dataclass
 
 from fastapi import HTTPException
-from sqlalchemy import exists, func, or_, select
-
 from backend.models import Role, Stage, Supplier
+from backend.models.enums import SUPPLIER_POOLS
 
 
 @dataclass(frozen=True)
@@ -15,9 +14,13 @@ class Actor:
     switch_token_id: int | None = None
 
 
-LEADERS = {Role.DECISION_MAKER, Role.COMPANY_LEADER}
-EDITORS = {Role.COMPANY_LEADER, Role.DEPARTMENT_MANAGER, Role.BUYER}
-MANAGERS = {Role.COMPANY_LEADER, Role.DEPARTMENT_MANAGER}
+LEADERS = {Role.COMPANY_LEADER}
+EXPERTS = {Role.AI_EXPERT}
+EDITORS = LEADERS | EXPERTS
+MANAGERS = LEADERS
+AUDIT_ROLES = LEADERS | {Role.SYSTEM_ADMIN}
+FOLLOWUP_ROLES = EDITORS | {Role.SYSTEM_ADMIN}
+POST_ADMISSION = (*SUPPLIER_POOLS["qualified"], *SUPPLIER_POOLS["risk"])
 CATALOG_ROLES = {Role.SALESPERSON, Role.MARKETING}
 
 
@@ -30,60 +33,42 @@ def require_role(actor, roles):
         deny()
 
 
-def require_read(actor):
-    if actor.user.role == Role.SYSTEM_ADMIN:
-        deny()
-
-
 def supplier_scope(actor):
     """Push scope into SQL before pagination, aggregates, and search."""
-    require_read(actor)
     user = actor.user
-    if user.role in LEADERS or user.role in CATALOG_ROLES:
+    if user.role in LEADERS | EXPERTS | CATALOG_ROLES:
         return True
-    if user.role == Role.DEPARTMENT_MANAGER:
-        return Supplier.department_id == user.department_id
-    if user.role == Role.BUYER:
-        own = Supplier.owner_id == user.id
-        if actor.client_source == "ai_skill":
-            return own
-        collaborators = func.json_each(Supplier.collaborator_ids).table_valued("key", "value")
-        collaborating = exists(select(1).select_from(collaborators).where(collaborators.c.value == user.id))
-        return or_(own, collaborating)
-    if user.role == Role.PRESALES_SUPPORT:
-        return (Supplier.need_support.is_(True)) & (Supplier.support_assignee_id == user.id)
+    if user.role == Role.SYSTEM_ADMIN:
+        return Supplier.stage.in_(POST_ADMISSION)
     deny()
 
 
 def can_view(actor, supplier):
     u = actor.user
-    if u.role in LEADERS or u.role in CATALOG_ROLES:
+    if u.role in LEADERS | EXPERTS | CATALOG_ROLES:
         return True
-    if u.role == Role.DEPARTMENT_MANAGER:
-        return supplier.department_id == u.department_id
-    if u.role == Role.BUYER:
-        return supplier.owner_id == u.id or (
-            actor.client_source == "web" and u.id in (supplier.collaborator_ids or [])
-        )
-    return u.role == Role.PRESALES_SUPPORT and supplier.need_support and supplier.support_assignee_id == u.id
+    return u.role == Role.SYSTEM_ADMIN and supplier.stage in POST_ADMISSION
 
 
 def sensitive_visible(actor, supplier):
     u = actor.user
     return u.role in LEADERS or (
-        u.role == Role.DEPARTMENT_MANAGER and supplier.department_id == u.department_id
-    ) or (u.role == Role.BUYER and supplier.owner_id == u.id)
+        u.role == Role.SYSTEM_ADMIN and can_view(actor, supplier)
+    ) or (u.role in EXPERTS and supplier.owner_id == u.id)
 
 
 def require_edit(actor, supplier):
     require_role(actor, EDITORS)
-    if not can_view(actor, supplier) or (actor.user.role == Role.BUYER and supplier.owner_id != actor.user.id):
+    if not sensitive_visible(actor, supplier):
         deny()
 
 
 def require_followup(actor, supplier):
-    require_role(actor, LEADERS | EDITORS | {Role.PRESALES_SUPPORT})
-    if not can_view(actor, supplier):
+    require_role(actor, FOLLOWUP_ROLES)
+    if not sensitive_visible(actor, supplier) and not (
+        actor.user.role in EXPERTS and actor.client_source == "web"
+        and actor.user.id in (supplier.collaborator_ids or [])
+    ):
         deny()
 
 
@@ -92,7 +77,7 @@ def require_stage(actor, supplier, stage):
     if stage == Stage.FROZEN:
         if actor.client_source == "ai_skill":
             deny("AI 助理禁止冻结停用供应商")
-        require_role(actor, LEADERS | {Role.DEPARTMENT_MANAGER})
+        require_role(actor, LEADERS)
         if not can_view(actor, supplier):
             deny()
     else:

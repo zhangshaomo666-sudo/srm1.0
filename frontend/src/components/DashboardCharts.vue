@@ -2,11 +2,11 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { init, use } from 'echarts/core'
 import { PieChart } from 'echarts/charts'
-import { GraphicComponent, LegendComponent, TooltipComponent } from 'echarts/components'
+import { TooltipComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
-import { STAGES } from '../lib/domain.js'
+import { STAGES, TYPES, GRADES, formatNumber } from '../lib/domain.js'
 
-use([PieChart, GraphicComponent, LegendComponent, TooltipComponent, CanvasRenderer])
+use([PieChart, TooltipComponent, CanvasRenderer])
 
 const props = defineProps({
   summary: { type: Object, default: null },
@@ -16,8 +16,18 @@ const emit = defineEmits(['navigate-stage', 'navigate-type', 'navigate-grade'])
 
 const distributionElement = ref(null)
 const distributionMode = ref('type')
-const lavender = ['--chart-lavender', '--chart-lilac', '--chart-mauve', '--chart-violet']
-const stageColors = [...lavender, '--primary', '--warning', '--danger']
+const stageColors = ['--chart-lilac', '--chart-mauve', '--chart-violet', '--primary', '--warning', '--danger']
+const supplyColors = ['#6D28D9', '#2563EB', '#0D9488', '#D97706', '#DC2626', '#475569']
+const gradeColors = ['#6D28D9', '#2563EB', '#0D9488', '#D97706']
+const distributionRows = computed(() => {
+  const byType = distributionMode.value === 'type'
+  const values = (byType ? props.summary?.by_type : props.summary?.by_grade) || {}
+  const labels = byType ? TYPES : GRADES
+  const colors = byType ? supplyColors : gradeColors
+  return labels.filter(name => Number(values[name]) > 0).map(name => ({
+    name, value: Number(values[name]), color: colors[labels.indexOf(name)],
+  }))
+})
 const stageRows = computed(() => STAGES.map((name, index) => ({
   name,
   count: Number(props.summary?.by_stage?.[name]) || 0,
@@ -38,35 +48,26 @@ function draw() {
   const textColor = token('--text-secondary')
   const surface = token('--surface')
 
-  const values = props.summary?.[distributionMode.value === 'type' ? 'by_type' : 'by_grade'] || {}
-  const data = Object.entries(values).map(([name, count]) => ({ name, value: Number(count) || 0 }))
   distributionChart.setOption({
     animationDuration: 380,
-    color: [token('--primary'), ...lavender.map(token).reverse()],
+    color: distributionRows.value.map(row => row.color),
     textStyle: { fontFamily, fontSize: 12, color: textColor },
-    tooltip: { trigger: 'item', renderMode: 'richText', formatter: '{b}：{c} 家（{d}%）', textStyle: { fontSize: 12 } },
-    legend: {
-      orient: 'vertical', right: '5%', top: 'center', itemWidth: 9, itemHeight: 9,
-      icon: 'circle', itemGap: 17,
-      textStyle: { fontFamily, fontSize: 12, color: textColor },
-      formatter: (name) => `${name}    ${values[name] ?? 0}`,
-    },
+    tooltip: { trigger: 'item', renderMode: 'richText', confine: true, formatter: '{b}：{c} 家（{d}%）', textStyle: { fontSize: 12 } },
     series: [{
-      type: 'pie', radius: ['53%', '75%'], center: ['30%', '50%'],
+      type: 'pie', radius: ['53%', '75%'], center: ['50%', '50%'],
       avoidLabelOverlap: true, label: { show: false }, labelLine: { show: false },
       itemStyle: { borderColor: surface, borderWidth: 2 },
       emphasis: { scaleSize: 5, label: { show: false } },
-      data,
-    }],
-    graphic: [{
-      type: 'group', left: '30%', top: 'center', bounding: 'raw',
-      children: [
-        { type: 'text', left: 'center', top: -22, style: { text: String(total.value), fill: token('--text-primary'), font: `600 24px ${fontFamily}`, align: 'center' } },
-        { type: 'text', left: 'center', top: 15, style: { text: '供应商', fill: textColor, font: `12px ${fontFamily}`, align: 'center' } },
-      ],
+      data: distributionRows.value.map(({ name, value }) => ({ name, value })),
     }],
   }, { notMerge: true })
   resize()
+}
+
+function selectDistribution(name) {
+  if (!props.loading && distributionRows.value.some(row => row.name === name)) {
+    emit(distributionMode.value === 'type' ? 'navigate-type' : 'navigate-grade', name)
+  }
 }
 
 function resize() {
@@ -75,12 +76,7 @@ function resize() {
 
 onMounted(() => {
   distributionChart = init(distributionElement.value)
-  distributionChart.on('click', params => {
-    const values = props.summary?.[distributionMode.value === 'type' ? 'by_type' : 'by_grade'] || {}
-    if (!props.loading && Object.hasOwn(values, params.name) && Number(params.value) > 0) {
-      emit(distributionMode.value === 'type' ? 'navigate-type' : 'navigate-grade', params.name)
-    }
-  })
+  distributionChart.on('click', params => selectDistribution(params.name))
   if (typeof ResizeObserver !== 'undefined') {
     observer = new ResizeObserver(resize)
     observer.observe(distributionElement.value)
@@ -133,8 +129,19 @@ onBeforeUnmount(() => {
           <button type="button" :class="{ active: distributionMode === 'grade' }" :aria-pressed="distributionMode === 'grade'" @click="distributionMode = 'grade'">等级</button>
         </div>
       </header>
-      <div class="chart-body">
-        <div ref="distributionElement" class="chart-canvas" role="img" :aria-label="`供应商按${distributionMode === 'type' ? '类别' : '等级'}分布环形图`" :class="{ 'chart-dimmed': !hasData || loading }"></div>
+      <div class="chart-body distribution-body">
+        <div class="distribution-ring" :class="{ 'chart-dimmed': !hasData || loading }">
+          <div ref="distributionElement" class="chart-canvas" role="img" :aria-label="`供应商按${distributionMode === 'type' ? '类别' : '等级'}分布环形图`"></div>
+          <div v-if="hasData && !loading" class="chart-total" aria-hidden="true"><strong>{{ formatNumber(total) }}</strong><span>供应商</span></div>
+        </div>
+        <ul v-if="hasData && !loading" class="distribution-legend" aria-label="供应结构图例">
+          <li v-for="row in distributionRows" :key="row.name">
+            <button type="button" @click="selectDistribution(row.name)">
+              <i :style="{ backgroundColor: row.color }" aria-hidden="true"></i>
+              <span>{{ row.name }}</span><span class="legend-number">{{ formatNumber(row.value) }}</span>
+            </button>
+          </li>
+        </ul>
         <div v-if="loading" class="chart-overlay" role="status">加载中…</div>
         <div v-else-if="!hasData" class="chart-overlay">暂无数据</div>
       </div>
@@ -148,7 +155,18 @@ onBeforeUnmount(() => {
 .chart-heading { padding: 10px 14px; min-height: 42px; }
 .chart-context { font-size: 12px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
 .chart-body { position: relative; padding: 0 10px 8px; }
+.distribution-body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(112px, .8fr); gap: 8px; align-items: center; }
+.distribution-ring { position: relative; min-width: 0; }
 .chart-canvas { width: 100%; height: 172px; }
+.chart-total { position: absolute; inset: 0; display: grid; place-content: center; text-align: center; gap: 2px; pointer-events: none; }
+.chart-total strong { font-size: 22px; font-weight: 600; color: var(--text-primary); }
+.chart-total span { color: var(--text-secondary); font-size: 12px; }
+.distribution-legend { display: grid; gap: 2px; margin: 0 6px 0 0; padding: 0; list-style: none; }
+.distribution-legend button { width: 100%; display: grid; grid-template-columns: 9px minmax(0, 1fr) auto; gap: 8px; align-items: center; border: 0; border-radius: 6px; background: transparent; color: var(--text-secondary); padding: 4px 6px; text-align: left; font-size: 12px; }
+.distribution-legend button:hover { background: var(--row-hover); color: var(--text-primary); }
+.distribution-legend button:focus-visible { outline-offset: -2px; }
+.distribution-legend i { height: 9px; border-radius: 50%; }
+.legend-number { white-space: nowrap; text-align: right; color: var(--text); }
 .stage-chart-body { min-height: 180px; padding-inline: 14px; }
 .stage-bars { display: grid; gap: 3px; margin: 0; padding: 2px 0; list-style: none; }
 .stage-row { display: grid; grid-template-columns: 4em minmax(0, 1fr); align-items: center; gap: 12px; width: 100%; height: 21px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: var(--text-secondary); text-align: left; font-size: 12px; }
