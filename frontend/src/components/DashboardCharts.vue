@@ -4,7 +4,8 @@ import { init, use } from 'echarts/core'
 import { PieChart } from 'echarts/charts'
 import { TooltipComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
-import { STAGES, TYPES, GRADES, formatNumber } from '../lib/domain.js'
+import { formatNumber } from '../lib/domain.js'
+import { options, stages } from '../lib/product.js'
 
 use([PieChart, TooltipComponent, CanvasRenderer])
 
@@ -22,16 +23,14 @@ const gradeColors = ['#6D28D9', '#2563EB', '#0D9488', '#D97706']
 const distributionRows = computed(() => {
   const byType = distributionMode.value === 'type'
   const values = (byType ? props.summary?.by_type : props.summary?.by_grade) || {}
-  const labels = byType ? TYPES : GRADES
   const colors = byType ? supplyColors : gradeColors
-  return labels.filter(name => Number(values[name]) > 0).map(name => ({
-    name, value: Number(values[name]), color: colors[labels.indexOf(name)],
-  }))
+  return options(byType ? 'category' : 'grade', true).map(({ value: code, label }, index) => ({
+    code, label, value: Number(values[code]) || 0, color: colors[index % colors.length],
+  })).filter(row => row.value > 0)
 })
-const stageRows = computed(() => STAGES.map((name, index) => ({
-  name,
-  count: Number(props.summary?.by_stage?.[name]) || 0,
-  color: stageColors[index],
+const stageRows = computed(() => stages.value.map((stage, index) => ({
+  ...stage, count: Number(props.summary?.by_stage?.[stage.code]) || 0,
+  color: stage.is_frozen ? '--danger' : stage.is_risk ? '--warning' : stageColors[index % 4],
 })))
 const maxStageCount = computed(() => Math.max(1, ...stageRows.value.map(stage => stage.count)))
 const total = computed(() => Number(props.summary?.total) || 0)
@@ -58,14 +57,14 @@ function draw() {
       avoidLabelOverlap: true, label: { show: false }, labelLine: { show: false },
       itemStyle: { borderColor: surface, borderWidth: 2 },
       emphasis: { scaleSize: 5, label: { show: false } },
-      data: distributionRows.value.map(({ name, value }) => ({ name, value })),
+      data: distributionRows.value.map(({ code, label, value }) => ({ id: code, name: label, value })),
     }],
   }, { notMerge: true })
   resize()
 }
 
 function selectDistribution(name) {
-  if (!props.loading && distributionRows.value.some(row => row.name === name)) {
+  if (!props.loading && distributionRows.value.some(row => row.code === name)) {
     emit(distributionMode.value === 'type' ? 'navigate-type' : 'navigate-grade', name)
   }
 }
@@ -76,7 +75,7 @@ function resize() {
 
 onMounted(() => {
   distributionChart = init(distributionElement.value)
-  distributionChart.on('click', params => selectDistribution(params.name))
+  distributionChart.on('click', params => selectDistribution(params.data.id))
   if (typeof ResizeObserver !== 'undefined') {
     observer = new ResizeObserver(resize)
     observer.observe(distributionElement.value)
@@ -107,8 +106,8 @@ onBeforeUnmount(() => {
       </header>
       <div class="chart-body stage-chart-body">
         <ul v-if="hasData && !loading" class="stage-bars" aria-label="供应商按合作阶段分布">
-          <li v-for="stage in stageRows" :key="stage.name">
-            <button type="button" class="stage-row" :disabled="!stage.count" :aria-label="`${stage.name} ${stage.count} 家`" @click="emit('navigate-stage', stage.name)">
+          <li v-for="stage in stageRows" :key="stage.code">
+            <button type="button" class="stage-row" :disabled="!stage.count" :aria-label="`${stage.name} ${stage.count} 家`" @click="emit('navigate-stage', stage.code)">
               <span class="stage-name">{{ stage.name }}</span>
               <span class="stage-measure">
                 <span class="stage-bar" :style="{ width: `${stage.count / maxStageCount * 100}%`, backgroundColor: `var(${stage.color})` }"></span>
@@ -135,10 +134,10 @@ onBeforeUnmount(() => {
           <div v-if="hasData && !loading" class="chart-total" aria-hidden="true"><strong>{{ formatNumber(total) }}</strong><span>供应商</span></div>
         </div>
         <ul v-if="hasData && !loading" class="distribution-legend" aria-label="供应结构图例">
-          <li v-for="row in distributionRows" :key="row.name">
-            <button type="button" @click="selectDistribution(row.name)">
+          <li v-for="row in distributionRows" :key="row.code">
+            <button type="button" @click="selectDistribution(row.code)">
               <i :style="{ backgroundColor: row.color }" aria-hidden="true"></i>
-              <span>{{ row.name }}</span><span class="legend-number">{{ formatNumber(row.value) }}</span>
+              <span>{{ row.label }}</span><span class="legend-number">{{ formatNumber(row.value) }}</span>
             </button>
           </li>
         </ul>
@@ -169,10 +168,10 @@ onBeforeUnmount(() => {
 .legend-number { white-space: nowrap; text-align: right; color: var(--text); }
 .stage-chart-body { min-height: 180px; padding-inline: 14px; }
 .stage-bars { display: grid; gap: 3px; margin: 0; padding: 2px 0; list-style: none; }
-.stage-row { display: grid; grid-template-columns: 4em minmax(0, 1fr); align-items: center; gap: 12px; width: 100%; height: 21px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: var(--text-secondary); text-align: left; font-size: 12px; }
+.stage-row { display: grid; grid-template-columns: minmax(4em, 28%) minmax(0, 1fr); align-items: center; gap: 12px; width: 100%; min-height: 21px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: var(--text-secondary); text-align: left; font-size: 12px; }
 .stage-row:hover:not(:disabled) { background: var(--row-hover); }
 .stage-row:disabled { opacity: 1; cursor: default; }
-.stage-name { white-space: nowrap; }
+.stage-name { overflow-wrap: anywhere; }
 .stage-measure { display: flex; align-items: center; gap: 7px; padding-right: 6ch; }
 .stage-bar { height: 10px; flex-shrink: 0; border-radius: 3px; }
 .stage-count { color: var(--text); font-variant-numeric: tabular-nums; }

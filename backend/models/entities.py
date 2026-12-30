@@ -15,8 +15,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from backend.core.database import Base
 from backend.models.enums import (
-    ClientSource, FollowupMethod, FollowupResult, Grade, ItemStatus,
-    Role, SourceChannel, Stage, SupplierType,
+    ClientSource, Role,
 )
 
 
@@ -59,16 +58,16 @@ class Supplier(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     supplier_code: Mapped[str] = mapped_column(String(30), unique=True, index=True)
     supplier_name: Mapped[str] = mapped_column(String(200), index=True)
-    supplier_type: Mapped[SupplierType] = mapped_column(enum_type(SupplierType, "supplier_type"), index=True)
+    supplier_type: Mapped[str] = mapped_column(String(100), index=True)
     sub_category: Mapped[str | None] = mapped_column(String(100))
-    grade: Mapped[Grade] = mapped_column(enum_type(Grade, "supplier_grade"), index=True)
-    stage: Mapped[Stage] = mapped_column(enum_type(Stage, "supplier_stage"), index=True)
+    grade: Mapped[str] = mapped_column(String(100), index=True)
+    stage: Mapped[str] = mapped_column(String(100), index=True)
     contact_name: Mapped[str] = mapped_column(String(100))
     contact_info: Mapped[str] = mapped_column(String(300), index=True)
     owner_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
     collaborator_ids: Mapped[list[int]] = mapped_column(MutableList.as_mutable(JSON), default=list)
     department_id: Mapped[str] = mapped_column(String(50), index=True)
-    source_channel: Mapped[SourceChannel] = mapped_column(enum_type(SourceChannel, "supplier_source"))
+    source_channel: Mapped[str] = mapped_column(String(100))
     lead_time_days: Mapped[int | None] = mapped_column(Integer)
     payment_terms: Mapped[str | None] = mapped_column(String(300))
     estimated_annual_amount: Mapped[Decimal | None] = mapped_column(Numeric(16, 2))
@@ -81,6 +80,7 @@ class Supplier(Base):
     remark: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, onupdate=utc_now)
+    extra_fields: Mapped[dict] = mapped_column(JSON, default=dict, server_default="{}")
 
     owner: Mapped[User] = relationship(foreign_keys=[owner_id])
     support_assignee: Mapped[User | None] = relationship(foreign_keys=[support_assignee_id])
@@ -110,7 +110,7 @@ class SupplierItem(Base):
     lead_time_days: Mapped[int | None] = mapped_column(Integer)
     unit_cost: Mapped[Decimal | None] = mapped_column(Numeric(16, 2))
     completion_time_metric: Mapped[str | None] = mapped_column(String(200))
-    status: Mapped[ItemStatus] = mapped_column(enum_type(ItemStatus, "item_status"), default=ItemStatus.NORMAL)
+    status: Mapped[str] = mapped_column(String(100))
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, onupdate=utc_now)
 
     supplier: Mapped[Supplier] = relationship(back_populates="items")
@@ -138,12 +138,12 @@ class SupplierFollowup(Base):
     supplier_id: Mapped[int] = mapped_column(ForeignKey("suppliers.id"), index=True)
     operator_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
     followup_date: Mapped[datetime] = mapped_column(DateTime, default=utc_now, index=True)
-    followup_method: Mapped[FollowupMethod] = mapped_column(enum_type(FollowupMethod, "followup_method"))
+    followup_method: Mapped[str] = mapped_column(String(100))
     content: Mapped[str] = mapped_column(Text)
-    result: Mapped[FollowupResult] = mapped_column(enum_type(FollowupResult, "followup_result"))
+    result: Mapped[str] = mapped_column(String(100))
     next_plan: Mapped[str | None] = mapped_column(String(500))
     next_followup_at: Mapped[date | None] = mapped_column(Date)
-    stage_after: Mapped[Stage | None] = mapped_column(enum_type(Stage, "followup_stage"))
+    stage_after: Mapped[str | None] = mapped_column(String(100))
     seed_key: Mapped[str | None] = mapped_column(String(80), unique=True)
 
     supplier: Mapped[Supplier] = relationship(back_populates="followups")

@@ -8,25 +8,22 @@ from uuid import uuid4
 from fastapi import HTTPException
 from sqlalchemy import select
 
-from backend.core.rbac import CATALOG_ROLES, can_view, deny, sensitive_visible
+from backend.core.product import FILE_TYPES
+from backend.core.rbac import can_view, deny, field_visible, require, require_feature
 from backend.models import Supplier, SupplierAttachment
 from backend.services.audit import record_diff
 from backend.services.serialization import columns
 
 
-MAX_FILE_BYTES = 10 * 1024 * 1024
-MAX_REQUEST_BYTES = MAX_FILE_BYTES + 64 * 1024
 CATEGORIES = {"资格证明", "营业执照", "其他"}
-FILE_TYPES = {
-    ".pdf": "application/pdf",
-    ".png": "image/png",
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".doc": "application/msword",
-    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    ".xls": "application/vnd.ms-excel",
-    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-}
+
+
+def max_file_bytes(actor):
+    return int(actor.product.rules.attachment_max_mb * 1024 * 1024)
+
+
+def size_error(actor):
+    return f"单个附件不得超过 {actor.product.rules.attachment_max_mb:g} MB"
 
 
 def attachment_data(row):
@@ -34,12 +31,12 @@ def attachment_data(row):
 
 
 def readable_supplier(session, actor, supplier_id):
-    if actor.user.role in CATALOG_ROLES:
-        deny()
+    require_feature(actor, "enable_attachments")
+    require(actor, "read_attachments")
     supplier = session.get(Supplier, supplier_id)
     if supplier is None or not can_view(actor, supplier):
         raise HTTPException(404, "供应商不存在或不可见")
-    if not sensitive_visible(actor, supplier):
+    if not field_visible(actor, supplier, "attachments"):
         deny()
     return supplier
 
@@ -54,15 +51,15 @@ def list_attachments(session, supplier_id):
 def save_attachment(session, actor, supplier, directory, upload, category):
     filename = PurePosixPath((upload.filename or "").replace("\\", "/")).name
     extension = Path(filename).suffix.lower()
-    if (extension not in FILE_TYPES or len(filename) > 255
+    if (extension not in actor.product.rules.attachment_allowed_exts or len(filename) > 255
             or any(ord(char) < 32 or ord(char) == 127 for char in filename)):
         raise HTTPException(422, "附件名称或扩展名不受支持")
     if category not in CATEGORIES:
         raise HTTPException(422, "请选择有效附件分类")
     if not upload.size:
         raise HTTPException(422, "附件不能为空")
-    if upload.size > MAX_FILE_BYTES:
-        raise HTTPException(413, "单个附件不得超过 10 MB")
+    if upload.size > max_file_bytes(actor):
+        raise HTTPException(413, size_error(actor))
 
     directory.mkdir(parents=True, exist_ok=True)
     storage_name = uuid4().hex + extension

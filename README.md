@@ -1,6 +1,8 @@
-# TsingWin 供应商管理系统 SRM v2
+# TsingWin 供应商管理系统 SRM v3
 
 SRM 工作台提供供应商总览、三大准入板块、库存台账、资格附件和审计。FastAPI 与 Vue 前端分开运行，远程 AI 平台通过标准库 HTTP CLI 接入。
+
+默认 AI 公司模板延续 v2 的功能与权限口径。行业 YAML 使用分组 `dicts` 和 `roles`，支持旧格式导入。通用企业模板切换用法见 [行业模板安装指南](docs/PRODUCT_TEMPLATES.md)。
 
 业务依据：[产品需求](docs/srm_prd.md)、[架构设计](docs/srm_architecture.md)。
 

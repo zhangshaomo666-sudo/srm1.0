@@ -1,4 +1,4 @@
-"""Independent SRM vocabulary; role values follow the CRM identity contract."""
+"""Fixed auth identifiers and legacy values used by the AI-company seed fixture."""
 
 from enum import Enum
 
@@ -44,20 +44,6 @@ class Stage(str, Enum):
     QUALIFIED = "合格准入"
     RECTIFICATION = "观察整改"
     FROZEN = "冻结停用"
-
-
-SUPPLIER_POOLS = {
-    "admission": (Stage.QUALIFICATION_REVIEW, Stage.SAMPLE_TESTING, Stage.NEGOTIATION),
-    "qualified": (Stage.QUALIFIED,),
-    "risk": (Stage.RECTIFICATION, Stage.FROZEN),
-}
-
-
-class QualificationStatus(str, Enum):
-    VALID = "valid"
-    EXPIRING = "expiring"
-    EXPIRED = "expired"
-    MISSING = "missing"
 
 
 class SourceChannel(str, Enum):

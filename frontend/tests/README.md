@@ -83,6 +83,10 @@ npx --yes --package @playwright/cli playwright-cli -s=srm-acceptance console err
 
 写入脚本要求后端响应包含 `X-SRM-Test-Database: ephemeral`。`browser-create.js` 创建测试供应商，`browser-workflows.js` 验证跟进、供货、编辑与审计，管理脚本覆盖转派和软冻结。`browser-service-attachments.js` 覆盖新建暂存多附件、部分上传失败后补传、下载权限、自定义二级分类、完成时间指标和库存 CSV 公式防护。运行前先启动临时后端及代理前端并获取页面快照。导出和截图保存到 `output/playwright/`。
 
+## 通用模板验收
+
+临时后端可加 `--general-template`，将隔离库切换到通用企业模板。用原代理配置打开 5175 后运行 `frontend/tests/browser-general-template.js`，检查模板品牌、板块流转、自定义主档字段和功能开关。
+
 ## 场景与通过条件
 
 | 场景 | 操作 | 通过条件 |

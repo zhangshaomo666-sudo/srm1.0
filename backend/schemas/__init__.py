@@ -6,11 +6,14 @@ from backend.schemas.suppliers import (
     ItemCreate,
     ItemUpdate,
     StageChange,
+    SubCategoryMigrate,
+    SubCategoryStatusChange,
     SupplierCreate,
     SupplierUpdate,
 )
 
 __all__ = [
     "AssignmentChange", "FollowupCreate", "ItemCreate", "ItemUpdate",
-    "StageChange", "SupplierCreate", "SupplierUpdate",
+    "StageChange", "SubCategoryMigrate", "SubCategoryStatusChange",
+    "SupplierCreate", "SupplierUpdate",
 ]

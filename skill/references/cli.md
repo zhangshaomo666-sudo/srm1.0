@@ -29,6 +29,15 @@ python .\srm_query.py --user-id EMP003 --switch-token $providedToken get-supplie
 
 成功时标准输出为 UTF-8 JSON，退出码 `0`。返回的 `authentication_method` 为 `default` 或 `switch_token`，后者含 `token_id`。回复末尾标注 `request_user_id` 与认证方式，并在令牌方式下附编号，禁止回显明文。请求失败时 stderr 输出 `error`（HTTP 失败含 `status`），未附认证方式时工号只代表尝试身份。参数错误退出码 `2`。写入失败不自动重试。
 
+## 模板元数据
+
+```text
+python srm_query.py get-schema
+python srm_query.py search-suppliers --pool admission --stage 初步接洽,评估询价 --type 产品采购
+```
+
+`get-schema` 读取 `GET /api/meta/schema`，返回当前模板标识、功能开关、板块与阶段语义、字典、自定义字段和当前身份策略。以上第二条命令适用于通用企业模板。业务命令将代码交给后端按当前模板验证。把代码与展示名称区分开，避免将默认模板的字典套用到其他部署。服务端 YAML 的分组 `dicts` 和 `roles` 由服务端解析。API 继续以 `dictionaries` 返回平铺字典，并通过 `role_policy` 返回当前身份策略。Skill 包中的 `config.example.json` 仅提供 CLI 连接配置。
+
 ## 查询命令
 
 ```text
@@ -47,13 +56,13 @@ python srm_query.py get-supplier-summary --dimension type --user-id EMP003 --swi
 七名人员为 EMP002 晟总、EMP003 郭总、EMP004 岑、EMP005 庞、EMP006 张、EMP011 马、EMP010 系统管理员。另保留默认只读服务身份 EMP008。干净种子库有 150 家供应商和 450 条目录项。`SUP-2026-0001` 对应华东恒瑞原料有限公司。
 
 - 名录和库存均接受 `--pool`。取值 `admission`（资质初审、打样评测、商务议价）、`qualified`（合格准入）、`risk`（观察整改、冻结停用）。按最近跟进或建档时间倒序。
-- 同级筛选 `--type`、`--sub-category`、`--stage`、`--qualification-status`、`--item-status`、`--owner-id` 和 `--grade` 可重复或以半角逗号分隔。字段内取并集，字段间取交集。类别为原材料、代工生产、物流仓储、耗材辅料、服务外包、硬件设备。二级分类精确匹配，服务外包支持知识产权和自定义值。资质依次为有效 `valid`、即将到期 `expiring`、已过期 `expired`、待完善 `missing`。物料状态可选正常供货、紧张预警、暂停供货。负责人使用本地数字 ID，等级支持 A级核心、B级常规、C级备选、待评估。
+- 同级筛选 `--type`、`--sub-category`、`--stage`、`--qualification-status`、`--item-status`、`--owner-id` 和 `--grade` 可重复或以半角逗号分隔。字段内取并集，字段间取交集。类别、二级分类、阶段、资质状态、物料状态和等级均以 `get-schema` 返回的字典 `code` 传参；接口响应同时返回原 `code` 及动态查字典生成的 `*_label` 显示名（如 `qualification_status_label`、`status_label`、`stage_label`、`supplier_type_label`、`grade_label`），面向用户展示时统一输出中文显示名，不得直接暴露英文 `code`。负责人使用本地数字 ID。
 - `check-inventory` 必须且只能传 `--sku` 或 `--keyword`。默认不限制阶段；`--only-qualified` 仅返回合格准入且未暂停供货的物料，**不会过滤资质过期或临期供应商**；与 `--all-stages` 互斥。品名搜索也可能返回 SKU 匹配结果，核对每条 `sku_code`。形成供货建议或需求满足方案前，必须通过 `get-supplier-alerts` 按 `supplier_id` 核对资质与逾期跟进风险，或逐一查询详情完成同等核对；过期来源标注待核验，不视为无风险采购来源。
 - 名录与库存支持 `--page`（默认 1）和 `--page-size`（默认 20，范围 1–100）。`--all` 从第一页合并全部可见页，要求 `--page=1`；结果包含 `all_pages: true` 与 `pages_fetched`。分页期间数据变化可能导致读取失败，不能把失败的部分结果当作完整汇总。
 - 详情目标三选一。编码与名称先检索全部匹配页再精确比较；不存在或同名歧义返回错误，不选择第一条。详情保留后端字段脱敏，时间轴截取最近 5 条，不补造缺少的 `followups`。
-- `--expire-days` 范围为 0–365。预警分组为 `overdue`、`qualification_expiring`、`qualification_expired`、`tight_inventory`。
-- 汇总可省略 `--dimension`；传 `type`、`stage` 或 `grade` 时，在后端 KPI 与分布外追加对应 `dimension` 和 `distribution`。两位总负责人可查全公司汇总，系统管理员可查准入后的汇总。其他身份调用此接口返回 403。
-- 非服务外包目录输出 `lead_time_days`，服务外包目录输出 `completion_time_metric`。时效缺失以空值返回。服务档案同时返回 `sub_category`。
+- `--expire-days` 范围为 0–365。省略时使用当前模板的规则。预警分组为 `overdue`、`qualification_expiring`、`qualification_expired`、`tight_inventory`。
+- 汇总可省略 `--dimension`；传 `type`、`stage` 或 `grade` 时，在后端 KPI 与分布外追加对应 `dimension` 和 `distribution`，同时在 `labels` 中返回各维度及 `qualification_status` 的 `code → 显示名` 映射，回复展示时优先使用 `labels` 中的中文显示名。两位总负责人可查全公司汇总，系统管理员可查准入后的汇总。其他身份调用此接口返回 403。
+- 目录的 `timing_mode` 为 `days` 时输出 `lead_time_days`，为 `metric` 时输出 `completion_time_metric`。时效缺失以空值返回。服务档案同时返回 `sub_category`。
 
 ## 只读审计
 
@@ -85,6 +94,7 @@ python srm_query.py edit-supplier-item --supplier-id 151 --item-id 451 --complet
 ```
 
 - 建档每次先查重。未加 `--confirm` 时只查询并返回 `confirmation_required`。有可见或隐藏的查重命中时停止提交，后端仍在落库前检查精确重复。建档默认资质初审，后端将负责人设为调用者。负责人、协作人、支持人员仅由总负责人在 Web 端分派。
+- `create-supplier` 和 `edit-supplier` 支持 `--extra-fields '{"vendor_ref":"EXT-101"}'`。服务端校验当前模板定义与字段分组权限，更新按键合并，传 `null` 清除该键。
 - 编辑主档仅接收名称、类别、二级分类、等级、常规阶段、联系人、联系方式、寻源渠道、默认交期、结算条件、年采金额、资质到期、下次跟进和备注。可用 `--clear-sub-category` 清空二级分类，切换到其他大类也会清空该字段。
 - 新增供货需要 `--supplier-id`、`--sku`、`--name`。编辑需要 `--supplier-id`、`--item-id` 及至少一个字段。非服务外包可用 `--lead-time-days`；服务外包用 `--completion-time-metric` 填写自定义完成标准，最多 200 字符，使用 `--clear-completion-time-metric` 清空。
 - EMP002、EMP003 可在全公司范围维护主档、目录和跟进。EMP004、EMP005、EMP006、EMP011 共享脱敏名录与库存，仅可维护本人负责记录。EMP010 在合格准入、观察整改和冻结停用范围内可看明文并追加跟进，不可通过跟进改阶段。EMP008 的业务写入返回 403。EMP001、EMP007、EMP009 已停用，无法签发令牌。不可见对象返回 404。写入与带 `switch_token_id` 的 `ai_skill` 字段级审计同一事务提交，失败后先核实结果。
@@ -101,5 +111,7 @@ python srm_query.py update-supplier-stage --supplier-id 1 --stage 商务议价
 | `--method` | 验厂考察、样品评测、线上会议、商务来访、电话、微信、邮件 |
 | `--result` | 通过、持续洽谈、需整改、待补资料、准入合格、暂停合作、淘汰 |
 | `--stage` / `--stage-after` | 资质初审、打样评测、商务议价、合格准入、观察整改 |
+
+上表列举 AI 公司模板值。其他部署先用 `get-schema` 核对字典。任何 `is_frozen: true` 的阶段写入由后端拦截并返回 403。
 
 跟进结果中的 `暂停合作`、`淘汰` 只是沟通结论，不会自动冻结供应商。不得借这些值声称已完成停用。写入由后端再次检查角色、归属与 AI 来源，并与审计一并提交；无权限返回错误。

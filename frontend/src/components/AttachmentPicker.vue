@@ -1,4 +1,5 @@
 <script setup>
+import { rules } from '../lib/product.js'
 defineProps({ files: { type: Array, required: true }, category: { type: String, required: true } })
 const emit = defineEmits(['update:files', 'update:category'])
 
@@ -14,7 +15,7 @@ function selectFiles(event) {
       <option>资格证明</option><option>营业执照</option><option>其他</option>
     </select></label>
     <label class="field">选择附件<input type="file" multiple
-      accept=".pdf,.png,.jpg,.jpeg,.doc,.docx,.xls,.xlsx" @change="selectFiles" /></label>
+      :accept="rules.attachment_allowed_exts?.join(',')" @change="selectFiles" /></label>
     <small class="muted-text">每个文件最多 10 MB，支持 PDF、图片、Word 和 Excel。</small>
     <ul v-if="files.length" class="attachment-queue" aria-label="待上传附件">
       <li v-for="(file, index) in files" :key="index">

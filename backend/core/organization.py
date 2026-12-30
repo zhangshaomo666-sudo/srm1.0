@@ -1,4 +1,7 @@
-"""SRM v2 personnel and the existing read-only Skill identity."""
+"""Default seed accounts and the one-time migration of pre-v2 identities.
+
+Runtime scope and permissions come from the installed product, not this roster.
+"""
 
 from sqlalchemy import select, update
 

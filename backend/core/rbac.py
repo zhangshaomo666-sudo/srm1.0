@@ -1,10 +1,15 @@
-"""One policy for SQL visibility, outbound fields, and inbound mutations."""
+"""Evaluate installed role policies for reads, field visibility, and writes."""
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from fastapi import HTTPException
-from backend.models import Role, Stage, Supplier
-from backend.models.enums import SUPPLIER_POOLS
+from sqlalchemy import and_, exists, func, or_, select, true
+
+from backend.models import Supplier
+
+if TYPE_CHECKING:
+    from backend.core.product import Product
 
 
 @dataclass(frozen=True)
@@ -12,102 +17,145 @@ class Actor:
     user: object
     client_source: str
     switch_token_id: int | None = None
+    product: "Product | None" = None
 
-
-LEADERS = {Role.COMPANY_LEADER}
-EXPERTS = {Role.AI_EXPERT}
-EDITORS = LEADERS | EXPERTS
-MANAGERS = LEADERS
-AUDIT_ROLES = LEADERS | {Role.SYSTEM_ADMIN}
-FOLLOWUP_ROLES = EDITORS | {Role.SYSTEM_ADMIN}
-POST_ADMISSION = (*SUPPLIER_POOLS["qualified"], *SUPPLIER_POOLS["risk"])
-CATALOG_ROLES = {Role.SALESPERSON, Role.MARKETING}
+    @property
+    def policy(self):
+        policy = self.product.policy(self.user.role) if self.product else None
+        if policy is None:
+            deny()
+        return policy
 
 
 def deny(message="当前身份无此操作权限"):
     raise HTTPException(status_code=403, detail=message)
 
 
-def require_role(actor, roles):
-    if actor.user.role not in roles:
+def allows(actor, permission):
+    return permission in actor.policy.permissions
+
+
+def require(actor, permission):
+    if not allows(actor, permission):
         deny()
 
 
+def require_feature(actor, feature):
+    if not getattr(actor.product.features, feature):
+        deny("当前模板未启用此功能")
+
+
+def collaborator_scope(identity):
+    collabs = func.json_each(Supplier.collaborator_ids).table_valued("value")
+    return exists(select(1).select_from(collabs).where(collabs.c.value == identity))
+
+
+def department_limited(actor):
+    return actor.product.features.enable_department_isolation and actor.policy.row_scope in {
+        "department", "shared_masked", "owner_or_collab",
+    }
+
+
 def supplier_scope(actor):
-    """Push scope into SQL before pagination, aggregates, and search."""
-    user = actor.user
-    if user.role in LEADERS | EXPERTS | CATALOG_ROLES:
-        return True
-    if user.role == Role.SYSTEM_ADMIN:
-        return Supplier.stage.in_(POST_ADMISSION)
-    deny()
+    """Apply row scope before searching, aggregating or paginating."""
+    require(actor, "read_suppliers")
+    scope = actor.policy.row_scope
+    conditions = [true()]
+    if department_limited(actor):
+        conditions.append(Supplier.department_id == actor.user.department_id)
+    if scope == "owner_or_collab":
+        conditions.append(or_(Supplier.owner_id == actor.user.id, collaborator_scope(actor.user.id)))
+    if scope == "stage_gated":
+        conditions.append(Supplier.stage.in_(actor.policy.visible_from_stages))
+    return and_(*conditions)
 
 
 def can_view(actor, supplier):
-    u = actor.user
-    if u.role in LEADERS | EXPERTS | CATALOG_ROLES:
-        return True
-    return u.role == Role.SYSTEM_ADMIN and supplier.stage in POST_ADMISSION
+    if not allows(actor, "read_suppliers"):
+        return False
+    if department_limited(actor) and supplier.department_id != actor.user.department_id:
+        return False
+    if actor.policy.row_scope == "owner_or_collab":
+        return supplier.owner_id == actor.user.id or actor.user.id in (supplier.collaborator_ids or [])
+    if actor.policy.row_scope == "stage_gated":
+        return supplier.stage in actor.policy.visible_from_stages
+    return True
 
 
-def sensitive_visible(actor, supplier):
-    u = actor.user
-    return u.role in LEADERS or (
-        u.role == Role.SYSTEM_ADMIN and can_view(actor, supplier)
-    ) or (u.role in EXPERTS and supplier.owner_id == u.id)
+def field_visible(actor, supplier, group):
+    fields = actor.policy.own_field_policy if supplier.owner_id == actor.user.id else actor.policy.other_field_policy
+    return group == "public" or fields.get(group, False)
 
 
-def require_edit(actor, supplier):
-    require_role(actor, EDITORS)
-    if not sensitive_visible(actor, supplier):
+def field_scope(actor, group):
+    conditions = []
+    if actor.policy.own_field_policy.get(group):
+        conditions.append(Supplier.owner_id == actor.user.id)
+    if actor.policy.other_field_policy.get(group):
+        conditions.append(Supplier.owner_id != actor.user.id)
+    return or_(*conditions) if conditions else None
+
+
+def require_edit(actor, supplier, permission="edit"):
+    require(actor, permission)
+    scope = actor.policy.write_scope
+    if scope == "none" or (scope == "owner" and supplier.owner_id != actor.user.id):
         deny()
 
 
 def require_followup(actor, supplier):
-    require_role(actor, FOLLOWUP_ROLES)
-    if not sensitive_visible(actor, supplier) and not (
-        actor.user.role in EXPERTS and actor.client_source == "web"
-        and actor.user.id in (supplier.collaborator_ids or [])
-    ):
-        deny()
+    require(actor, "followup")
+    if allows(actor, "collaborator_followup_web") and actor.client_source == "web" and actor.user.id in (supplier.collaborator_ids or []):
+        return
+    require_edit(actor, supplier, "followup")
+
+
+def reject_ai_freeze(actor, stage):
+    definition = actor.product.stage(stage)
+    if definition and definition.is_frozen and actor.client_source == "ai_skill":
+        deny("AI 助理禁止冻结停用供应商")
 
 
 def require_stage(actor, supplier, stage):
-    # Every route that can alter stage (including create/edit/followup) uses this.
-    if stage == Stage.FROZEN:
-        if actor.client_source == "ai_skill":
-            deny("AI 助理禁止冻结停用供应商")
-        require_role(actor, LEADERS)
+    reject_ai_freeze(actor, stage)
+    definition = actor.product.stage(stage)
+    if definition is None:
+        raise HTTPException(422, "无效的合作阶段")
+    if definition.is_frozen:
+        require(actor, "freeze_web")
         if not can_view(actor, supplier):
             deny()
     else:
         require_edit(actor, supplier)
 
 
-SENSITIVE_FIELDS = {"contact_name", "contact_info", "payment_terms", "estimated_annual_amount", "remark", "support_detail"}
+SUPPLIER_GROUPS = {
+    "contact_name": "contact", "contact_info": "contact", "payment_terms": "commercial",
+    "estimated_annual_amount": "commercial", "remark": "internal_note", "support_detail": "internal_note",
+}
 CATALOG_FIELDS = {
-    "id", "supplier_code", "supplier_name", "supplier_type", "grade", "stage", "lead_time_days",
-    "qualification_expire_at", "qualification_status", "followup_overdue", "items", "sub_category",
+    "id", "supplier_code", "supplier_name", "supplier_type", "supplier_type_label",
+    "grade", "grade_label", "stage", "stage_label", "lead_time_days",
+    "qualification_expire_at", "qualification_status", "qualification_status_label",
+    "followup_overdue", "items", "sub_category", "sub_category_label", "extra_fields", "timing_mode",
 }
 
 
 def redact_supplier(actor, supplier, data):
-    if not sensitive_visible(actor, supplier):
-        data = {k: v for k, v in data.items() if k not in SENSITIVE_FIELDS}
-    if actor.user.role in CATALOG_ROLES:
-        data = {k: v for k, v in data.items() if k in CATALOG_FIELDS}
+    data = {key: value for key, value in data.items()
+            if key not in SUPPLIER_GROUPS or field_visible(actor, supplier, SUPPLIER_GROUPS[key])}
+    if not allows(actor, "internal_directory"):
+        data = {key: value for key, value in data.items() if key in CATALOG_FIELDS}
     return data
 
 
 def redact_item(actor, supplier, data):
-    if not sensitive_visible(actor, supplier):
-        data = {k: v for k, v in data.items() if k != "unit_cost"}
+    if not field_visible(actor, supplier, "commercial"):
+        data.pop("unit_cost", None)
     return data
 
 
 def redact_followup(actor, supplier, data):
-    # Free text can quote prices or personal contacts. Restricted readers get
-    # structured timeline metadata; assigned reviewers also see their own text.
-    if not sensitive_visible(actor, supplier) and data.get("operator_id") != actor.user.id:
-        data = {k: v for k, v in data.items() if k not in {"content", "next_plan"}}
+    if not field_visible(actor, supplier, "internal_note") and data.get("operator_id") != actor.user.id:
+        return {key: value for key, value in data.items() if key not in {"content", "next_plan"}}
     return data

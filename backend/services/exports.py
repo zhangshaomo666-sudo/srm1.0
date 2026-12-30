@@ -4,7 +4,7 @@ import csv
 import io
 import re
 
-from backend.core.rbac import LEADERS, require_role
+from backend.core.rbac import require, require_feature
 from backend.services.serialization import item_data, supplier_data
 from backend.services.suppliers import filtered_query, inventory_query, recent_supplier_order
 
@@ -28,17 +28,28 @@ def encode_csv(fieldnames, rows):
 
 
 def export_csv(session, actor, filters):
-    require_role(actor, LEADERS)
-    rows = session.scalars(filtered_query(actor, filters).order_by(*recent_supplier_order()))
+    require_feature(actor, "enable_export")
+    require(actor, "export")
+    rows = session.scalars(filtered_query(actor, filters).order_by(*recent_supplier_order(actor)))
     fieldnames = ["id", "supplier_code", "supplier_name", "supplier_type", "sub_category", "grade", "stage",
                   "contact_name", "contact_info", "owner_id", "source_channel", "lead_time_days", "payment_terms",
                   "estimated_annual_amount", "qualification_expire_at", "qualification_status", "need_support",
                   "support_detail", "last_followup_at", "next_followup_at", "remark"]
-    return encode_csv(fieldnames, (supplier_data(actor, row, with_items=False) for row in rows))
+    if not actor.product.features.enable_qualification_tracking:
+        fieldnames = [key for key in fieldnames if not key.startswith("qualification_")]
+    custom_keys = [field.code for field in actor.product.custom_fields]
+    fieldnames.extend(f"extra_fields.{key}" for key in custom_keys)
+
+    def export_row(row):
+        data = supplier_data(actor, row, with_items=False)
+        return {**data, **{f"extra_fields.{key}": value for key, value in data["extra_fields"].items()}}
+
+    return encode_csv(fieldnames, (export_row(row) for row in rows))
 
 
 def export_inventory_csv(session, actor, filters):
-    require_role(actor, LEADERS)
+    require_feature(actor, "enable_export")
+    require(actor, "export")
     rows = session.execute(inventory_query(actor, filters))
     fieldnames = ["supplier_code", "supplier_name", "supplier_type", "sub_category", "sku_code", "item_name",
                   "spec", "available_stock", "moq", "lead_time_days", "completion_time_metric", "unit_cost", "status"]

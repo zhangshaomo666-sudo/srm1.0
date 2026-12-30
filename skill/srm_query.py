@@ -28,18 +28,9 @@ MAX_CONFIG_BYTES = 64 * 1024
 MAX_ID = 9223372036854775807
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 MAX_ALL_PAGES = 10000
-SUPPLIER_TYPES = ("原材料", "代工生产", "物流仓储", "耗材辅料", "服务外包", "硬件设备")
-GRADES = ("A级核心", "B级常规", "C级备选", "待评估")
-REGULAR_STAGES = ("资质初审", "打样评测", "商务议价", "合格准入", "观察整改")
-ALL_STAGES = (*REGULAR_STAGES, "冻结停用")
-FOLLOWUP_METHODS = ("验厂考察", "样品评测", "线上会议", "商务来访", "电话", "微信", "邮件")
-FOLLOWUP_RESULTS = ("通过", "持续洽谈", "需整改", "待补资料", "准入合格", "暂停合作", "淘汰")
-SOURCE_CHANNELS = ("行业展会", "主动寻源", "内部推荐", "官网询盘", "招标入库", "其他")
-ITEM_STATUSES = ("正常供货", "紧张预警", "暂停供货")
-QUALIFICATION_STATES = ("valid", "expiring", "expired", "missing")
 SUPPLIER_FIELDS = ("supplier_name", "supplier_type", "sub_category", "grade", "stage", "contact_name",
                    "contact_info", "source_channel", "lead_time_days", "payment_terms", "estimated_annual_amount",
-                   "qualification_expire_at", "next_followup_at", "remark")
+                   "qualification_expire_at", "next_followup_at", "remark", "extra_fields")
 ITEM_FIELDS = ("sku_code", "item_name", "spec", "available_stock", "moq", "lead_time_days",
                "completion_time_metric", "unit_cost", "status")
 
@@ -362,7 +353,16 @@ def catalog_query(args):
             if (value := getattr(args, key)) is not None}
 
 
+def product_schema(client):
+    data = client.request("GET", "/api/meta/schema")
+    if not isinstance(data, dict) or not isinstance(data.get("stages"), list) or not isinstance(data.get("dictionaries"), list):
+        raise CliError("invalid_response", "SRM 元数据格式无效")
+    return data
+
+
 def execute(client: SrmClient, args):
+    if args.command == "get-schema":
+        return product_schema(client)
     if args.command == "search-suppliers":
         return fetch_pages(client, "/api/suppliers", {
             **catalog_query(args), "keyword": args.keyword,
@@ -430,31 +430,42 @@ def present_catalog_timing(value):
         return [present_catalog_timing(row) for row in value]
     if not isinstance(value, dict):
         return value
-    result = {key: present_catalog_timing(field) for key, field in value.items()}
-    if result.get("supplier_type") == "服务外包":
+    result = {key: field if key == "extra_fields" else present_catalog_timing(field) for key, field in value.items()}
+    if result.get("timing_mode") == "metric":
         result.pop("lead_time_days", None)
-    elif "sku_code" in result and "supplier_type" in result:
+    elif result.get("timing_mode") == "days":
         result.pop("completion_time_metric", None)
     return result
 
 
+def parse_extra_fields(value):
+    try:
+        data = json.loads(value, parse_constant=reject_json_constant)
+    except ValueError:
+        raise argparse.ArgumentTypeError("扩展字段须为 JSON 对象") from None
+    if not isinstance(data, dict) or len(data) > 32:
+        raise argparse.ArgumentTypeError("扩展字段须为最多 32 项的 JSON 对象")
+    return data
+
+
 def supplier_write_options(command, *, creating=False):
     command.add_argument("--name", dest="supplier_name", required=creating, type=text_between(1, 200))
-    command.add_argument("--type", dest="supplier_type", required=creating, choices=SUPPLIER_TYPES)
+    command.add_argument("--type", dest="supplier_type", required=creating, type=text_between(1, 100))
     category = command.add_mutually_exclusive_group()
     category.add_argument("--sub-category", type=text_between(1, 100))
     category.add_argument("--clear-sub-category", dest="sub_category", action="store_const", const=None)
-    command.add_argument("--grade", choices=GRADES)
-    command.add_argument("--stage", choices=REGULAR_STAGES)
+    command.add_argument("--grade", type=text_between(1, 100))
+    command.add_argument("--stage", type=text_between(1, 100))
     command.add_argument("--contact-name", required=creating, type=text_between(1, 100))
     command.add_argument("--contact-info", required=creating, type=text_between(1, 200))
-    command.add_argument("--source-channel", required=creating, choices=SOURCE_CHANNELS)
+    command.add_argument("--source-channel", required=creating, type=text_between(1, 100))
     command.add_argument("--lead-time-days", type=integer_between(1, 36500))
     command.add_argument("--payment-terms", type=text_between(0, 300))
     command.add_argument("--estimated-annual-amount")
     command.add_argument("--qualification-expire-at", type=parse_date)
     command.add_argument("--next-followup-at", type=parse_date)
     command.add_argument("--remark", type=text_between(0, 10000))
+    command.add_argument("--extra-fields", type=parse_extra_fields, help="模板扩展字段 JSON 对象，null 清空对应字段")
 
 
 def item_write_options(command, *, creating=False):
@@ -464,33 +475,26 @@ def item_write_options(command, *, creating=False):
     command.add_argument("--spec", type=text_between(0, 300))
     command.add_argument("--available-stock", type=integer_between(0, MAX_ID))
     command.add_argument("--moq", type=integer_between(1, MAX_ID))
-    command.add_argument("--lead-time-days", type=integer_between(1, 36500), help="非服务外包的交付时效（天）")
+    command.add_argument("--lead-time-days", type=integer_between(1, 36500), help="类别要求数值时填写交付时效（天）")
     metric = command.add_mutually_exclusive_group()
-    metric.add_argument("--completion-time-metric", type=text_between(1, 200), help="仅服务外包，自定义完成时间指标")
+    metric.add_argument("--completion-time-metric", type=text_between(1, 200), help="类别要求文本时填写完成时间指标")
     metric.add_argument("--clear-completion-time-metric", dest="completion_time_metric", action="store_const", const=None)
     command.add_argument("--unit-cost")
-    command.add_argument("--status", choices=ITEM_STATUSES)
+    command.add_argument("--status", type=text_between(1, 100))
 
 
 def catalog_options(command):
     def many(parse):
         return lambda value: [parse(part.strip()) for part in value.split(",")]
 
-    def choice(options):
-        def parse(value):
-            if value not in options:
-                raise argparse.ArgumentTypeError(f"可选值：{'、'.join(options)}")
-            return value
-        return parse
-
-    command.add_argument("--type", dest="supplier_type", action="append", type=many(choice(SUPPLIER_TYPES)))
+    command.add_argument("--type", dest="supplier_type", action="append", type=many(text_between(1, 100)))
     command.add_argument("--sub-category", action="append", type=many(text_between(1, 100)))
-    command.add_argument("--stage", action="append", type=many(choice(ALL_STAGES)))
-    command.add_argument("--qualification-status", action="append", type=many(choice(QUALIFICATION_STATES)))
-    command.add_argument("--item-status", action="append", type=many(choice(ITEM_STATUSES)))
+    command.add_argument("--stage", action="append", type=many(text_between(1, 100)))
+    command.add_argument("--qualification-status", action="append", type=many(text_between(1, 100)))
+    command.add_argument("--item-status", action="append", type=many(text_between(1, 100)))
     command.add_argument("--owner-id", action="append", type=many(integer_between(1, MAX_ID)))
-    command.add_argument("--grade", action="append", type=many(choice(GRADES)))
-    command.add_argument("--pool", choices=("admission", "qualified", "risk"))
+    command.add_argument("--grade", action="append", type=many(text_between(1, 100)))
+    command.add_argument("--pool", type=text_between(1, 100))
 
 
 def build_parser() -> Parser:
@@ -513,6 +517,8 @@ def build_parser() -> Parser:
         command_parser.add_argument("--page", type=integer_between(1, 1000000), default=1)
         command_parser.add_argument("--page-size", type=integer_between(1, 100), default=20)
         command_parser.add_argument("--all", action="store_true", help="读取所有分页；须从第 1 页开始")
+
+    command("get-schema", "读取当前 SRM 模板、启用功能、字典和权限")
 
     search = command("search-suppliers", "按权限检索供应商")
     search.add_argument("--keyword", type=text_between(1, 200))
@@ -539,7 +545,7 @@ def build_parser() -> Parser:
     selector.add_argument("--supplier-id", type=integer_between(1, MAX_ID))
 
     alerts = command("get-supplier-alerts", "查询可见供应商预警")
-    alerts.add_argument("--expire-days", type=integer_between(0, 365), default=30)
+    alerts.add_argument("--expire-days", type=integer_between(0, 365), help="省略时使用当前模板规则")
 
     summary = command("get-supplier-summary", "查询后端授权的看板汇总")
     summary.add_argument("--dimension", choices=("type", "stage", "grade"))
@@ -553,17 +559,17 @@ def build_parser() -> Parser:
 
     followup = command("add-supplier-followup", "追加考察/沟通记录")
     followup.add_argument("--supplier-id", type=integer_between(1, MAX_ID), required=True)
-    followup.add_argument("--method", choices=FOLLOWUP_METHODS, required=True)
+    followup.add_argument("--method", type=text_between(1, 100), required=True)
     followup.add_argument("--content", type=text_between(1, 20000), required=True)
-    followup.add_argument("--result", choices=FOLLOWUP_RESULTS, required=True)
+    followup.add_argument("--result", type=text_between(1, 100), required=True)
     followup.add_argument("--followup-date", type=parse_datetime)
     followup.add_argument("--next-plan", type=text_between(1, 500))
     followup.add_argument("--next-followup-at", type=parse_date)
-    followup.add_argument("--stage-after", choices=REGULAR_STAGES)
+    followup.add_argument("--stage-after", type=text_between(1, 100))
 
     stage = command("update-supplier-stage", "更新常规合作阶段，禁止冻结停用")
     stage.add_argument("--supplier-id", type=integer_between(1, MAX_ID), required=True)
-    stage.add_argument("--stage", choices=REGULAR_STAGES, required=True)
+    stage.add_argument("--stage", type=text_between(1, 100), required=True)
 
     create = command("create-supplier", "查重新建供应商，提交须显式确认", argument_default=argparse.SUPPRESS)
     supplier_write_options(create, creating=True)

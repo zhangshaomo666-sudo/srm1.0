@@ -18,6 +18,7 @@ pydantic-settings==2.13.1
 pydantic_core==2.41.5
 Pygments==2.21.0
 pytest==9.0.2
+PyYAML==6.0.3
 python-dotenv==1.2.4
 python-multipart==0.0.22
 SQLAlchemy==2.0.48

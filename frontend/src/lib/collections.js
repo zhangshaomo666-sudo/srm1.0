@@ -1,3 +1,5 @@
+import { statusSemantic } from './product.js'
+
 const PAGE_SIZE = 100
 const MAX_PAGES = 10000
 
@@ -52,7 +54,7 @@ export function matchesCatalog(row, filters, stocks) {
   }
   const statuses = values(filters.item_status)
   return (!filters.low_stock && !statuses.length) || stocks.some(status =>
-    (!filters.low_stock || status === '紧张预警') && (!statuses.length || statuses.includes(status)))
+    (!filters.low_stock || statusSemantic(status) === 'tight') && (!statuses.length || statuses.includes(status)))
 }
 
 /** Filter only rows and fields already returned by the authorized API. */

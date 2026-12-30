@@ -1,5 +1,4 @@
-export const TYPES = ['原材料', '代工生产', '物流仓储', '耗材辅料', '服务外包', '硬件设备']
-export const SERVICE_SUB_CATEGORIES = ['法务外包', '财务外包', 'IT外包', '人力资源外包', '咨询服务', '知识产权']
+import { features, may, policyFor, pools, stageInfo, statusSemantic } from './product.js'
 // The local account switcher uses fixed demo choices, independent of the scoped staff directory.
 export const DEMO_ACCOUNT_CHOICES = [
   { employee_code: 'EMP002', role: 'company_leader', name: '晟总' },
@@ -20,46 +19,50 @@ export function sortStaff(users) {
     (staffOrder.get(left.employee_code) ?? staffOrder.size) - (staffOrder.get(right.employee_code) ?? staffOrder.size) ||
     String(left.employee_code).localeCompare(String(right.employee_code)))
 }
-export const GRADES = ['A级核心', 'B级常规', 'C级备选', '待评估']
-export const POOLS = {
-  admission: { label: '准入推进中', stages: ['资质初审', '打样评测', '商务议价'] },
-  qualified: { label: '合格供应商池', stages: ['合格准入'] },
-  risk: { label: '风险与停用池', stages: ['观察整改', '冻结停用'] },
+export const poolOfStage = stage => Object.keys(pools.value).find(pool => pools.value[pool].stages.includes(stage))
+export const canSummary = user => may(user, 'read_summary')
+export const canAudit = user => may(user, 'audit_logs_read')
+export const canCreate = user => may(user, 'create')
+export const canOwn = user => may(user, 'eligible_owner')
+export const canCollaborate = user => may(user, 'eligible_collaborator')
+export const canExport = user => features.value.enable_export && may(user, 'export')
+export const canInventory = user => features.value.enable_inventory_ledger && may(user, 'read_inventory')
+export function stageAllowed(user, stage) {
+  const policy = policyFor(user)
+  return may(user, 'read_suppliers') && (policy.row_scope !== 'stage_gated' || policy.visible_from_stages.includes(stage))
 }
-export const STAGES = Object.values(POOLS).flatMap(pool => pool.stages)
-export const poolOfStage = stage => Object.keys(POOLS).find(pool => POOLS[pool].stages.includes(stage))
-export const QUALIFICATIONS = [
-  { value: 'valid', label: '有效' }, { value: 'expiring', label: '即将到期' },
-  { value: 'expired', label: '已过期' }, { value: 'missing', label: '待完善' },
-]
-export const SOURCES = ['行业展会', '主动寻源', '内部推荐', '官网询盘', '招标入库', '其他']
-export const METHODS = ['验厂考察', '样品评测', '线上会议', '商务来访', '电话', '微信', '邮件']
-export const RESULTS = ['通过', '持续洽谈', '需整改', '待补资料', '准入合格', '暂停合作', '淘汰']
-export const ITEM_STATUSES = ['正常供货', '紧张预警', '暂停供货']
-export const isLeadership = user => user?.role === 'company_leader'
-export const isExpert = user => user?.role === 'ai_expert'
-export const isCatalog = user => ['salesperson', 'marketing'].includes(user?.role)
-export const isAdmin = user => user?.role === 'system_admin'
-export const canSummary = user => isLeadership(user) || isAdmin(user)
-export const canAudit = canSummary
-export const canCreate = user => isLeadership(user) || isExpert(user)
-export function inScope(user, supplier) {
-  if (!user || !supplier) return false
-  if (canCreate(user) || isCatalog(user)) return true
-  return isAdmin(user) && ['qualified', 'risk'].includes(poolOfStage(supplier.stage))
+function inScope(user, supplier) {
+  if (!supplier || !stageAllowed(user, supplier.stage)) return false
+  const scope = policyFor(user).row_scope
+  if (features.value.enable_department_isolation && ['department', 'shared_masked', 'owner_or_collab'].includes(scope)
+      && supplier.department_id !== user.department_id) return false
+  return scope !== 'owner_or_collab' || user.id === supplier.owner_id || supplier.collaborator_ids?.includes(user.id)
 }
-export const canEdit = (user, supplier) => inScope(user, supplier) && (isLeadership(user) || (isExpert(user) && supplier.owner_id === user.id))
-export const canFollowup = (user, supplier) => inScope(user, supplier) && (
-  canEdit(user, supplier) || isAdmin(user) || (isExpert(user) && supplier.collaborator_ids?.includes(user.id))
-)
-export const canFreeze = (user, supplier) => inScope(user, supplier) && isLeadership(user)
-export const canAssign = canFreeze
-export const hasSensitive = (user, supplier) => canEdit(user, supplier) || (isAdmin(user) && inScope(user, supplier))
+function canWrite(user, supplier, permission) {
+  const scope = policyFor(user)?.write_scope
+  return inScope(user, supplier) && may(user, permission) &&
+    (scope === 'all' || (scope === 'owner' && supplier.owner_id === user.id))
+}
+export const canEdit = (user, supplier) => canWrite(user, supplier, 'edit')
+export const canEditItems = (user, supplier) => canWrite(user, supplier, 'edit_items')
+export const canFollowup = (user, supplier) => inScope(user, supplier) && may(user, 'followup') &&
+  (canWrite(user, supplier, 'followup') || (may(user, 'collaborator_followup_web') && supplier.collaborator_ids?.includes(user.id)))
+export const canFreeze = (user, supplier) => inScope(user, supplier) && may(user, 'freeze_web')
+export const canAssign = (user, supplier) => inScope(user, supplier) && may(user, 'assign_web')
+export function fieldVisible(user, supplier, group) {
+  if (group === 'public') return true
+  const policy = policyFor(user)
+  const fields = supplier.owner_id === user?.id ? policy?.own_field_policy : policy?.other_field_policy
+  return Boolean(fields?.[group])
+}
+export const canReadAttachments = (user, supplier) => features.value.enable_attachments && inScope(user, supplier) &&
+  may(user, 'read_attachments') && fieldVisible(user, supplier, 'attachments')
+export const canUploadAttachments = (user, supplier) => canReadAttachments(user, supplier) && canWrite(user, supplier, 'upload_attachments')
 export const accountName = person => person?.name?.replace(/\s*[（(][^（）()]*[）)]\s*$/u, '').trim() || '—'
 export function accountLabel(person) {
   if (!person) return '—'
   const name = accountName(person)
-  const title = roleTitles[person.role] || person.job_title
+  const title = policyFor(person)?.name || roleTitles[person.role] || person.job_title
   return title && name !== '—' && title !== name ? `${title} · ${name}` : title || name
 }
 export const personName = (users, id) => accountLabel(users.find(user => user.id === id))
@@ -69,8 +72,13 @@ export function formatDate(value, time = false) {
   if (!value) return '—'
   if (!time) return value.slice(0, 10).replaceAll('-', '.')
   const parsed = new Date(value.endsWith('Z') || /[+-]\d\d:\d\d$/.test(value) ? value : `${value}Z`)
-  return Number.isNaN(parsed.getTime()) ? value : parsed.toLocaleString('zh-CN', { hour12: false })
+  return Number.isNaN(parsed.getTime()) ? value : parsed.toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })
 }
-export const badgeClass = value => ['合格准入', '正常供货', '通过', '准入合格', 'A级核心'].includes(value)
-  ? 'badge-success' : ['冻结停用', '暂停供货', '已过期', '淘汰'].includes(value)
-    ? 'badge-danger' : ['紧张预警', '观察整改', '需整改', '资质临期'].includes(value) ? 'badge-warning' : 'badge-muted'
+export function badgeClass(value) {
+  const stage = stageInfo(value)
+  const semantic = statusSemantic(value)
+  if (stage?.is_frozen || semantic === 'paused') return 'badge-danger'
+  if (stage?.is_risk || semantic === 'tight') return 'badge-warning'
+  if (stage?.is_qualified || semantic === 'normal') return 'badge-success'
+  return 'badge-muted'
+}

@@ -1,0 +1,136 @@
+# SRM 行业模板。code 为稳定业务标识，部署配置和账号凭据由独立流程管理。
+template_code: ai_solution
+template_name: AI 公司
+version: '3.0'
+
+branding:
+  app_title: 供应商管理系统  # 浏览器标题
+  company_name: TsingWin  # 品牌名称
+  logo_path: /tsingwin-logo.png  # 同源静态品牌图
+  entity_label: 供应商  # 名录与表单中的业务称呼
+  currency_symbol: 万元  # 金额显示单位，不转换数值
+
+features:
+  enable_department_isolation: false  # 按角色范围启用部门隔离
+  enable_qualification_tracking: true  # 显示并跟踪供应商资质
+  enable_inventory_ledger: true  # 开放库存台账，关闭时保留档案目录
+  enable_attachments: true  # 开放附件入口与接口
+  enable_alert_overview_page: false  # 显示预警总览入口
+  enable_export: true  # 开放 CSV 导出入口与接口
+
+rules:
+  default_sort: recent_activity_desc  # 名录及台账默认排序
+  allow_multi_select_filters: true  # 同级筛选接受逗号或重复参数
+  qualification_expiring_days: 30  # 资质即将到期的天数窗口
+  attachment_max_mb: 10  # 单个附件大小上限，单位 MiB
+  attachment_allowed_exts: [.pdf, .png, .jpg, .jpeg, .doc, .docx, .xls, .xlsx]  # 开放的扩展名，受安全白名单约束
+
+ai_redlines:
+  forbid_freeze_stage: true  # 禁止 AI 切换到冻结语义阶段
+  forbid_physical_delete: true  # 禁止物理删除
+  require_switch_token: true  # 保留既有短时令牌校验
+
+# 板块按 sort_order 排列，每个阶段只归属一个板块。
+pools:
+  - {code: admission, name: 准入推进中, sort_order: 10, stage_codes: [资质初审, 打样评测, 商务议价]}
+  - {code: qualified, name: 合格供应商池, sort_order: 20, stage_codes: [合格准入]}
+  - {code: risk, name: 风险与停用池, sort_order: 30, stage_codes: [观察整改, 冻结停用]}
+
+# 阶段标记决定建档默认值、合格询货、风险与冻结。迁移有引用的旧阶段须提供 --stage-map。
+stages:
+  - {code: 资质初审, name: 资质初审, sort_order: 10, is_default: true, is_qualified: false, is_risk: false, is_frozen: false}
+  - {code: 打样评测, name: 打样评测, sort_order: 20, is_default: false, is_qualified: false, is_risk: false, is_frozen: false}
+  - {code: 商务议价, name: 商务议价, sort_order: 30, is_default: false, is_qualified: false, is_risk: false, is_frozen: false}
+  - {code: 合格准入, name: 合格准入, sort_order: 40, is_default: false, is_qualified: true, is_risk: false, is_frozen: false}
+  - {code: 观察整改, name: 观察整改, sort_order: 50, is_default: false, is_qualified: false, is_risk: true, is_frozen: false}
+  - {code: 冻结停用, name: 冻结停用, sort_order: 60, is_default: false, is_qualified: false, is_risk: true, is_frozen: true}
+
+# 字典按类型分组，组内按 sort_order 排列。二级分类以 parent_code 关联大类，timing 控制交期字段。
+dicts:
+  department:
+    - {code: 总裁办, name: 总裁办, sort_order: 10}
+    - {code: 市场部, name: 市场部, sort_order: 20}
+    - {code: 销售部, name: 销售部, sort_order: 30}
+  category:
+    - {code: 原材料, name: 原材料, sort_order: 10,
+       attributes: {timing: days, allow_custom_subcategory: false,
+                    labels: {tab: 供货目录, entity: 物料, code: 物料编码, name: 物料名称, spec: 规格型号, stock: 参考库存, moq: 最小起订, timing: 专项交期, cost: 采购底价}}}
+    - {code: 代工生产, name: 代工生产, sort_order: 20,
+       attributes: {timing: days, allow_custom_subcategory: false,
+                    labels: {tab: 产品与产能, entity: 产品, code: 产品编码, name: 产品名称, spec: 工艺与规格, stock: 参考产能/备货, moq: 最小起订量, timing: 交付周期, cost: 加工/采购底价}}}
+    - {code: 物流仓储, name: 物流仓储, sort_order: 30,
+       attributes: {timing: days, allow_custom_subcategory: false,
+                    labels: {tab: 服务与路线, entity: 服务, code: 服务/路线编码, name: 路线名称, spec: 运力规格, stock: 可用运力/仓容, moq: 起运/起订量, timing: 参考时效, cost: 协议底价}}}
+    - {code: 耗材辅料, name: 耗材辅料, sort_order: 40,
+       attributes: {timing: days, allow_custom_subcategory: false,
+                    labels: {tab: 供货目录, entity: 物料, code: 物料编码, name: 物料名称, spec: 规格型号, stock: 参考库存, moq: 最小起订, timing: 专项交期, cost: 采购底价}}}
+    - {code: 服务外包, name: 服务外包, sort_order: 50,
+       attributes: {timing: metric, allow_custom_subcategory: true,
+                    labels: {tab: 服务目录, entity: 服务, code: 服务编码, name: 服务名称, spec: 服务范围与标准, stock: 可排期余量, moq: 起购量/周期, timing: 完成时间指标, cost: 服务底价}}}
+    - {code: 硬件设备, name: 硬件设备, sort_order: 60,
+       attributes: {timing: days, allow_custom_subcategory: true,
+                    labels: {tab: 设备目录, entity: 设备, code: 设备编码, name: 设备名称, spec: 型号规格, stock: 参考库存, moq: 最小起订, timing: 专项交期, cost: 采购底价}}}
+  sub_category:
+    - {code: 法务外包, name: 法务外包, sort_order: 10, parent_code: 服务外包}
+    - {code: 财务外包, name: 财务外包, sort_order: 20, parent_code: 服务外包}
+    - {code: IT外包, name: IT外包, sort_order: 30, parent_code: 服务外包}
+    - {code: 人力资源外包, name: 人力资源外包, sort_order: 40, parent_code: 服务外包}
+    - {code: 咨询服务, name: 咨询服务, sort_order: 50, parent_code: 服务外包}
+    - {code: 知识产权, name: 知识产权, sort_order: 60, parent_code: 服务外包}
+  qualification_status:
+    - {code: valid, name: 有效, sort_order: 10}
+    - {code: expiring, name: 即将到期, sort_order: 20}
+    - {code: expired, name: 已过期, sort_order: 30}
+    - {code: missing, name: 待完善, sort_order: 40}
+  item_status:
+    - {code: 正常供货, name: 正常供货, sort_order: 10, attributes: {semantic: normal, is_default: true}}
+    - {code: 紧张预警, name: 紧张预警, sort_order: 20, attributes: {semantic: tight, is_default: false}}
+    - {code: 暂停供货, name: 暂停供货, sort_order: 30, attributes: {semantic: paused, is_default: false}}
+  grade:
+    - {code: A级核心, name: A级核心, sort_order: 10, attributes: {is_default: false}}
+    - {code: B级常规, name: B级常规, sort_order: 20, attributes: {is_default: false}}
+    - {code: C级备选, name: C级备选, sort_order: 30, attributes: {is_default: false}}
+    - {code: 待评估, name: 待评估, sort_order: 40, attributes: {is_default: true}}
+  source_channel:
+    - {code: 行业展会, name: 行业展会, sort_order: 10}
+    - {code: 主动寻源, name: 主动寻源, sort_order: 20}
+    - {code: 内部推荐, name: 内部推荐, sort_order: 30}
+    - {code: 官网询盘, name: 官网询盘, sort_order: 40}
+    - {code: 招标入库, name: 招标入库, sort_order: 50}
+    - {code: 其他, name: 其他, sort_order: 60}
+  followup_method:
+    - {code: 验厂考察, name: 验厂考察, sort_order: 10}
+    - {code: 样品评测, name: 样品评测, sort_order: 20}
+    - {code: 线上会议, name: 线上会议, sort_order: 30}
+    - {code: 商务来访, name: 商务来访, sort_order: 40}
+    - {code: 电话, name: 电话, sort_order: 50, attributes: {is_default: true}}
+    - {code: 微信, name: 微信, sort_order: 60}
+    - {code: 邮件, name: 邮件, sort_order: 70}
+  followup_result:
+    - {code: 通过, name: 通过, sort_order: 10}
+    - {code: 持续洽谈, name: 持续洽谈, sort_order: 20, attributes: {is_default: true}}
+    - {code: 需整改, name: 需整改, sort_order: 30}
+    - {code: 待补资料, name: 待补资料, sort_order: 40}
+    - {code: 准入合格, name: 准入合格, sort_order: 50}
+    - {code: 暂停合作, name: 暂停合作, sort_order: 60}
+    - {code: 淘汰, name: 淘汰, sort_order: 70}
+
+# 行范围：all 全量，department 部门，owner_or_collab 负责人或协作人，
+# shared_masked 共享名录并按字段策略隐藏，stage_gated 仅限 visible_from_stages 中的阶段。
+# own/other 按是否为负责人选用；commercial 商业条款，contact 联系信息，
+# internal_note 内部备注，attachments 附件。字段组未声明或设为 false 时均隐藏。
+roles:
+  - {code: company_leader, name: 总负责人, row_scope: all, write_scope: all, directory_scope: all, own_field_policy: {commercial: true, contact: true, internal_note: true, attachments: true}, other_field_policy: {commercial: true, contact: true, internal_note: true, attachments: true},
+     permissions: [read_suppliers, read_inventory, read_alerts, internal_directory, create, edit, edit_items, followup, read_attachments, upload_attachments, eligible_owner, read_summary, audit_logs_read, export, freeze_web, assign_web]}
+  - {code: ai_expert, name: AI专家, row_scope: shared_masked, write_scope: owner, directory_scope: all, own_field_policy: {commercial: true, contact: true, internal_note: true, attachments: true}, other_field_policy: {},
+     permissions: [read_suppliers, read_inventory, read_alerts, internal_directory, create, edit, edit_items, followup, read_attachments, upload_attachments, eligible_owner, eligible_collaborator, collaborator_followup_web]}
+  - {code: system_admin, name: 系统管理员, row_scope: stage_gated, visible_from_stages: [合格准入, 观察整改, 冻结停用], write_scope: all, directory_scope: all, own_field_policy: {commercial: true, contact: true, internal_note: true, attachments: true}, other_field_policy: {commercial: true, contact: true, internal_note: true, attachments: true},
+     permissions: [read_suppliers, read_inventory, read_alerts, internal_directory, read_summary, read_attachments, audit_logs_read, followup]}
+  - {code: salesperson, name: 只读服务身份, row_scope: all,
+     permissions: [read_suppliers, read_inventory, read_alerts]}
+  - {code: marketing, name: 只读身份, row_scope: all,
+     permissions: [read_suppliers, read_inventory, read_alerts]}
+
+# 扩展字段支持 text、integer、number、boolean、date、select；select 须配置 options。
+# field_group 可设 public 或角色字段组，决定可见范围。
+custom_fields: []

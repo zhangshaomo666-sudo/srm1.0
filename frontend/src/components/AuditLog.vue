@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { accountLabel } from '../lib/domain.js'
+import { accountLabel, canAudit } from '../lib/domain.js'
+import { dictName, stageName } from '../lib/product.js'
 
 const props = defineProps({
   api: { type: Object, required: true },
@@ -17,8 +18,7 @@ const operatorId = ref('')
 const loading = ref(false)
 const error = ref('')
 const expanded = ref(new Set())
-const allowedRoles = new Set(['company_leader', 'system_admin'])
-const allowed = computed(() => allowedRoles.has(props.user?.role))
+const allowed = computed(() => canAudit(props.user))
 const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
 const pageStart = computed(() => total.value ? (page.value - 1) * pageSize.value + 1 : 0)
 const pageEnd = computed(() => Math.min(page.value * pageSize.value, total.value))
@@ -29,6 +29,7 @@ const actionNames = {
   create: '新建档案', update: '编辑档案', change_stage: '阶段变更', assign: '转派负责',
   add_followup: '新增跟进', followup_sync: '跟进同步', create_item: '新增物料', update_item: '库存维护',
   upload_attachment: '上传附件',
+  toggle_sub_category: '二级分类启停', migrate_sub_category: '二级分类迁移',
   issue_switch_token: '签发令牌', revoke_switch_token: '吊销令牌', use_switch_token: '令牌访问',
 }
 const targetNames = { supplier: '供应商', supplier_item: '供货物料', followup: '考察跟进', demo_switch_token: '短时令牌' }
@@ -43,7 +44,9 @@ const fieldNames = {
   item_name: '物料名称', spec: '规格型号', available_stock: '参考库存', moq: '起订量',
   unit_cost: '参考底价', status: '供货状态', operator_id: '操作人员', followup_date: '沟通时间',
   followup_method: '沟通方式', content: '沟通内容', result: '沟通结果', next_plan: '下一步计划', stage_after: '跟进阶段', seed_key: '样本标识',
-  sub_category: '二级分类', completion_time_metric: '完成时间指标', attachment_id: '附件编号',
+  sub_category: '二级分类', parent_code: '所属大类', enabled: '启用状态',
+  affected_count: '影响条数', affected_supplier_ids: '影响供应商编号',
+  completion_time_metric: '完成时间指标', attachment_id: '附件编号',
   original_filename: '文件名', size_bytes: '大小（字节）', content_type: '文件类型', category: '附件分类', uploaded_by: '上传人员',
 }
 
@@ -57,6 +60,7 @@ function formatTime(value) {
   const parsed = new Date(/[zZ]$|[+-]\d{2}:\d{2}$/.test(value) ? value : `${value}Z`)
   if (Number.isNaN(parsed.getTime())) return value
   return new Intl.DateTimeFormat('zh-CN', {
+    timeZone: 'Asia/Shanghai',
     year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false,
   }).format(parsed)
 }
@@ -71,9 +75,14 @@ function changes(row) {
 
 function formatValue(value, field) {
   if (value === null || value === undefined || value === '') return '—'
+  if (field === 'stage' || field === 'stage_after') return stageName(value)
+  const dictionary = { supplier_type: 'category', parent_code: 'category', sub_category: 'sub_category', status: 'item_status', grade: 'grade',
+    department_id: 'department', source_channel: 'source_channel', followup_method: 'followup_method', result: 'followup_result' }[field]
+  if (dictionary) return dictName(dictionary, value)
   if (typeof value === 'boolean') return value ? '是' : '否'
   if (['owner_id', 'operator_id', 'support_assignee_id', 'uploaded_by'].includes(field)) return personName(value)
   if (field === 'collaborator_ids' && Array.isArray(value)) return value.map(personName).join('、') || '—'
+  if (field === 'affected_supplier_ids' && Array.isArray(value)) return value.map(id => `#${id}`).join('、') || '—'
   if (typeof value === 'object') return JSON.stringify(value)
   return String(value)
 }
@@ -162,7 +171,7 @@ onBeforeUnmount(() => { disposed = true; requestVersion += 1 })
                 <td>{{ row.user_id == null ? '本地令牌管理' : personName(row.user_id) }}</td>
                 <td><span class="badge" :class="row.client_source === 'ai_skill' ? 'audit-ai' : 'badge-muted'">{{ row.client_source === 'ai_skill' ? 'AI 助理' : '网页端' }}</span><span v-if="row.switch_token_id && row.target_type !== 'demo_switch_token'" class="audit-target-id" :title="`短时令牌 #${row.switch_token_id}`">#{{ row.switch_token_id }}</span></td>
                 <td>{{ actionNames[row.action] || row.action }}</td>
-                <td><span>{{ targetNames[row.target_type] || row.target_type }}</span><span class="audit-target-id">#{{ row.target_id }}</span></td>
+                <td><span>{{ row.action === 'toggle_sub_category' ? '二级分类' : (targetNames[row.target_type] || row.target_type) }}</span><span v-if="row.target_id" class="audit-target-id">#{{ row.target_id }}</span></td>
                 <td class="audit-summary"><span :title="changes(row).map(change => change.label).join('、')">{{ changes(row).slice(0, 3).map(change => change.label).join('、') }}{{ changes(row).length > 3 ? ` 等 ${changes(row).length} 项` : '' }}</span></td>
                 <td class="audit-control"><button type="button" class="audit-expand-button" :aria-expanded="expanded.has(row.id)" :aria-controls="`audit-diff-${row.id}`" @click="toggle(row.id)">{{ expanded.has(row.id) ? '收起' : '展开' }}<span aria-hidden="true">{{ expanded.has(row.id) ? '−' : '+' }}</span></button></td>
               </tr>

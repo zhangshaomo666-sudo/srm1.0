@@ -4,7 +4,9 @@ import OverlayPanel from './OverlayPanel.vue'
 import SupplierAttachments from './SupplierAttachments.vue'
 import { PARTIAL_UPLOAD_MESSAGE } from '../lib/attachments.js'
 import { catalogLabels } from '../lib/catalogLabels.js'
-import { STAGES, METHODS, RESULTS, ITEM_STATUSES, canCreate, canEdit, canFollowup, canFreeze, canAssign, hasSensitive, isExpert, formatDate, formatMoney, personName, badgeClass, accountLabel } from '../lib/domain.js'
+import { canOwn, canCollaborate, canEdit, canEditItems, canFollowup, canFreeze, canAssign, canReadAttachments, canUploadAttachments,
+  formatDate, formatMoney, personName, badgeClass, accountLabel } from '../lib/domain.js'
+import { branding, customFields, customText, defaultItem, dictItem, dictName, options, stageInfo, stageName, stages, statusSemantic } from '../lib/product.js'
 
 const props = defineProps({ supplierId: Number, user: Object, users: { type: Array, default: () => [] }, api: Object, refreshToken: Number, attachmentFailed: Boolean })
 const emit = defineEmits(['close', 'edit', 'changed', 'attachments-uploaded'])
@@ -12,13 +14,22 @@ const supplier = ref(null), loading = ref(true), error = ref(''), success = ref(
 const tab = ref(props.attachmentFailed ? 'attachments' : 'history'), showFollowup = ref(false), showAssignment = ref(false), freezeConfirm = ref(false)
 const stage = ref(''), itemEditor = ref(null)
 const assignment = reactive({ owner_id: '', collaborator_ids: [] })
-const followup = reactive({ followup_method: '电话', content: '', result: '持续洽谈', next_plan: '', next_followup_at: '', followup_date: '', stage_after: '' })
+const newFollowup = () => ({
+  followup_method: defaultItem('followup_method') ?? options('followup_method')[0]?.value,
+  result: defaultItem('followup_result') ?? options('followup_result')[0]?.value,
+  content: '', next_plan: '', next_followup_at: '', followup_date: '', stage_after: '',
+})
+const followup = reactive(newFollowup())
 const item = reactive({ sku_code: '', item_name: '', spec: '', available_stock: 0, moq: 1, lead_time_days: '', completion_time_metric: '', unit_cost: '', status: '正常供货' })
 let itemBaseline = {}, alive = true, requestVersion = 0
 onBeforeUnmount(() => { alive = false; requestVersion++ })
 
 const editable = computed(() => supplier.value && canEdit(props.user, supplier.value))
-const attachmentsAllowed = computed(() => hasSensitive(props.user, supplier.value))
+const itemsEditable = computed(() => canEditItems(props.user, supplier.value))
+const attachmentsAllowed = computed(() => canReadAttachments(props.user, supplier.value))
+const attachmentsEditable = computed(() => canUploadAttachments(props.user, supplier.value))
+const freezeStage = ref('')
+const frozenStages = computed(() => stages.value.filter(stage => stage.is_frozen))
 const labels = computed(() => catalogLabels(supplier.value?.supplier_type))
 const tabs = computed(() => [
   { key: 'history', label: '考察记录', count: supplier.value?.followups?.length ?? 0 },
@@ -28,11 +39,12 @@ const tabs = computed(() => [
 const followupAllowed = computed(() => supplier.value && canFollowup(props.user, supplier.value))
 const assignable = computed(() => supplier.value && canAssign(props.user, supplier.value))
 const freezable = computed(() => supplier.value && canFreeze(props.user, supplier.value))
-const regularStages = computed(() => STAGES.filter(value => value !== '冻结停用'))
+const regularStages = computed(() => stages.value.filter(stage => !stage.is_frozen))
 const hasCosts = computed(() => supplier.value?.items?.some(row => Object.hasOwn(row, 'unit_cost')) || false)
-const ownerOptions = computed(() => props.users.filter(canCreate))
-const collaborators = computed(() => ownerOptions.value.filter(person => isExpert(person) && person.id !== Number(assignment.owner_id)))
-const qualificationLabels = { expired: '资质过期', expiring: '资质临期', valid: '资质有效', missing: '资质待补' }
+const ownerOptions = computed(() => props.users.filter(canOwn))
+const collaborators = computed(() => ownerOptions.value.filter(person => canCollaborate(person) && person.id !== Number(assignment.owner_id)))
+const shownCustomFields = computed(() => customFields.value.filter(field =>
+  Object.hasOwn(supplier.value?.extra_fields ?? {}, field.code)))
 
 async function load() {
   const version = ++requestVersion
@@ -74,12 +86,16 @@ async function mutate(operation, message, after) {
   finally { if (alive) busy.value = false }
 }
 function changeStage() {
-  if (!editable.value || stage.value === supplier.value.stage || stage.value === '冻结停用') return
+  if (!editable.value || stage.value === supplier.value.stage || stageInfo(stage.value)?.is_frozen) return
   mutate(() => props.api.post(`/suppliers/${props.supplierId}/stage`, { stage: stage.value }), '合作阶段已更新')
 }
+function toggleFreeze() {
+  freezeStage.value = frozenStages.value[0]?.code
+  freezeConfirm.value = !freezeConfirm.value
+}
 function freeze() {
-  if (!freezable.value) return
-  mutate(() => props.api.post(`/suppliers/${props.supplierId}/stage`, { stage: '冻结停用' }), '已冻结停用', () => { freezeConfirm.value = false })
+  if (!freezable.value || !stageInfo(freezeStage.value)?.is_frozen) return
+  mutate(() => props.api.post(`/suppliers/${props.supplierId}/stage`, { stage: freezeStage.value }), '合作阶段已更新', () => { freezeConfirm.value = false })
 }
 function openAssignment() {
   assignment.owner_id = supplier.value.owner_id
@@ -105,7 +121,7 @@ function saveFollowup() {
   }
   if (editable.value && followup.stage_after) payload.stage_after = followup.stage_after
   mutate(() => props.api.post(`/suppliers/${props.supplierId}/followups`, payload), '考察记录已追加', () => {
-    Object.assign(followup, { followup_method: '电话', content: '', result: '持续洽谈', next_plan: '', next_followup_at: '', followup_date: '', stage_after: '' })
+    Object.assign(followup, newFollowup())
     showFollowup.value = false
   })
 }
@@ -120,12 +136,12 @@ function itemPayload() {
   }
 }
 function openItem(row = null) {
-  if (!editable.value) return
+  if (!itemsEditable.value) return
   itemEditor.value = row ? row.id : 'new'
   Object.assign(item, { sku_code: row?.sku_code || '', item_name: row?.item_name || '', spec: row?.spec || '',
     available_stock: row?.available_stock ?? 0, moq: row?.moq ?? 1,
     lead_time_days: row?.lead_time_days ?? '', completion_time_metric: row?.completion_time_metric ?? '',
-    unit_cost: row?.unit_cost ?? '', status: row?.status || '正常供货' })
+    unit_cost: row?.unit_cost ?? '', status: row?.status || defaultItem('item_status') })
   itemBaseline = itemPayload()
 }
 
@@ -135,7 +151,7 @@ function moveTab(index, offset) {
   document.getElementById(`${next}-tab`)?.focus()
 }
 function saveItem() {
-  if (!editable.value) return
+  if (!itemsEditable.value) return
   const data = itemPayload()
   if (!/^SKU-[A-Z0-9][A-Z0-9-]*$/.test(data.sku_code) || data.sku_code.length > 60) { error.value = 'SKU 编码格式不正确'; return }
   if (!data.item_name) { error.value = `请填写${labels.value.name}`; return }
@@ -152,36 +168,39 @@ function saveItem() {
 </script>
 
 <template>
-  <OverlayPanel title="供应商详情" kind="drawer" :close-disabled="busy" @close="emit('close')">
+  <OverlayPanel :title="`${branding.entity_label}详情`" kind="drawer" :close-disabled="busy" @close="emit('close')">
     <div class="drawer-body">
       <div v-if="loading && !supplier" class="empty-state" role="status">正在读取档案…</div>
       <div v-if="error" class="notice notice-error" role="alert">{{ error }} <button v-if="!supplier" type="button" class="btn btn-ghost" @click="load">重试</button></div>
       <div v-if="success" class="notice notice-success" role="status">{{ success }}</div>
       <template v-if="supplier">
         <section class="supplier-hero">
-          <div class="supplier-hero-text"><p class="eyebrow">{{ supplier.supplier_code }}</p><h2>{{ supplier.supplier_name }}</h2><div class="badge-row"><span class="badge" :class="badgeClass(supplier.stage)">{{ supplier.stage }}</span><span class="badge badge-neutral">{{ supplier.grade }}</span><span class="badge" :class="supplier.qualification_status === 'expired' ? 'badge-danger' : supplier.qualification_status === 'expiring' ? 'badge-warning' : 'badge-neutral'">{{ qualificationLabels[supplier.qualification_status] }}</span><span v-if="supplier.need_support" class="badge badge-info">需支持</span><span v-if="supplier.sub_category" class="badge badge-neutral supplier-sub-category">{{ supplier.sub_category }}</span></div></div>
+          <div class="supplier-hero-text"><p class="eyebrow">{{ supplier.supplier_code }}</p><h2>{{ supplier.supplier_name }}</h2><div class="badge-row"><span class="badge" :class="badgeClass(supplier.stage)">{{ stageName(supplier.stage) }}</span><span class="badge badge-neutral">{{ dictName('grade', supplier.grade) }}</span><span v-if="supplier.qualification_status" class="badge" :class="supplier.qualification_status === 'expired' ? 'badge-danger' : supplier.qualification_status === 'expiring' ? 'badge-warning' : 'badge-neutral'">{{ dictName('qualification_status', supplier.qualification_status) }}</span><span v-if="supplier.need_support" class="badge badge-info">需支持</span><span v-if="supplier.sub_category" class="badge badge-neutral supplier-sub-category">{{ dictName('sub_category', supplier.sub_category) }}</span></div></div>
           <button v-if="editable" type="button" class="btn btn-primary" :disabled="busy" @click="emit('edit', supplier)">编辑档案</button>
         </section>
         <dl class="detail-grid">
-          <div><dt>供应类别</dt><dd>{{ supplier.supplier_type }}</dd></div>
+          <div><dt>供应类别</dt><dd>{{ dictName('category', supplier.supplier_type) }}</dd></div>
           <div v-if="supplier.owner_id"><dt>采购负责</dt><dd>{{ personName(users, supplier.owner_id) }}</dd></div>
           <div v-if="!labels.textTiming"><dt>默认{{ labels.timing }}</dt><dd>{{ supplier.lead_time_days ?? '—' }}<span v-if="supplier.lead_time_days != null"> 天</span></dd></div>
           <div><dt>{{ labels.tab }}</dt><dd>{{ supplier.items?.length || 0 }} 项{{ labels.entity }}</dd></div>
-          <div><dt>资质到期</dt><dd>{{ formatDate(supplier.qualification_expire_at) }}</dd></div>
+          <div v-if="supplier.qualification_status"><dt>资质到期</dt><dd>{{ formatDate(supplier.qualification_expire_at) }}</dd></div>
           <div v-if="Object.hasOwn(supplier, 'next_followup_at')"><dt>下次跟进</dt><dd :class="{ 'text-danger': supplier.followup_overdue }">{{ formatDate(supplier.next_followup_at) }}<span v-if="supplier.followup_overdue"> · 已逾期</span></dd></div>
           <div v-if="Object.hasOwn(supplier, 'contact_name')"><dt>联系人员</dt><dd>{{ supplier.contact_name || '—' }}</dd></div>
           <div v-if="Object.hasOwn(supplier, 'contact_info')"><dt>联系方式</dt><dd>{{ supplier.contact_info || '—' }}</dd></div>
           <div v-if="Object.hasOwn(supplier, 'payment_terms')"><dt>结算条款</dt><dd>{{ supplier.payment_terms || '—' }}</dd></div>
-          <div v-if="Object.hasOwn(supplier, 'estimated_annual_amount')"><dt>年采金额</dt><dd>{{ formatMoney(supplier.estimated_annual_amount) }} 万元</dd></div>
+          <div v-if="Object.hasOwn(supplier, 'estimated_annual_amount')"><dt>年采金额</dt><dd>{{ formatMoney(supplier.estimated_annual_amount) }} {{ branding.currency_symbol }}</dd></div>
           <div v-if="supplier.support_detail" class="span-2"><dt>支持事项</dt><dd>{{ supplier.support_detail }}<span v-if="supplier.support_assignee_id"> · {{ personName(users, supplier.support_assignee_id) }}</span></dd></div>
           <div v-if="supplier.remark" class="span-2"><dt>内部备注</dt><dd>{{ supplier.remark }}</dd></div>
+          <div v-for="field in shownCustomFields" :key="field.code"><dt>{{ field.name }}</dt><dd>{{ customText(supplier.extra_fields[field.code]) }}</dd></div>
         </dl>
         <div v-if="editable || assignable || freezable" class="management-row">
-          <form v-if="editable" class="inline-stage" @submit.prevent="changeStage"><label for="drawer-stage">合作阶段</label><select id="drawer-stage" v-model="stage" :disabled="busy"><option v-if="stage === '冻结停用'" disabled>冻结停用</option><option v-for="value in regularStages" :key="value">{{ value }}</option></select><button class="btn btn-ghost" :disabled="busy || stage === supplier.stage">更新阶段</button></form>
+          <form v-if="editable" class="inline-stage" @submit.prevent="changeStage"><label for="drawer-stage">合作阶段</label><select id="drawer-stage" v-model="stage" :disabled="busy"><option v-if="stageInfo(stage)?.is_frozen" :value="stage" disabled>{{ stageName(stage) }}</option><option v-for="value in regularStages" :key="value.code" :value="value.code">{{ value.name }}</option></select><button class="btn btn-ghost" :disabled="busy || stage === supplier.stage">更新阶段</button></form>
           <button v-if="assignable" type="button" class="btn btn-ghost" :disabled="busy" @click="openAssignment">转派负责</button>
-          <button v-if="freezable && supplier.stage !== '冻结停用'" type="button" class="btn btn-danger-ghost" :disabled="busy" @click="freezeConfirm = !freezeConfirm">冻结停用</button>
+          <button v-if="freezable && !stageInfo(supplier.stage)?.is_frozen && frozenStages.length" type="button" class="btn btn-danger-ghost" :disabled="busy" @click="toggleFreeze">{{ frozenStages.length === 1 ? frozenStages[0].name : '冻结停用' }}</button>
         </div>
-        <div v-if="freezeConfirm" class="notice notice-warning freeze-confirm"><span>确认冻结该供应商？冻结后不再计入合格供货来源。</span><button type="button" class="btn btn-danger" :disabled="busy" @click="freeze">确认冻结</button><button type="button" class="btn btn-ghost" :disabled="busy" @click="freezeConfirm = false">取消</button></div>
+        <div v-if="freezeConfirm" class="notice notice-warning freeze-confirm"><span>确认变更为{{ stageName(freezeStage) }}？</span><select v-if="frozenStages.length > 1" v-model="freezeStage" aria-label="冻结阶段">
+            <option v-for="option in frozenStages" :key="option.code" :value="option.code">{{ option.name }}</option>
+          </select><button type="button" class="btn btn-danger" :disabled="busy" @click="freeze">确认冻结</button><button type="button" class="btn btn-ghost" :disabled="busy" @click="freezeConfirm = false">取消</button></div>
         <form v-if="showAssignment && assignable" class="inline-form" @submit.prevent="saveAssignment"><h3>负责人转派</h3><fieldset :disabled="busy"><div class="form-grid"><label class="field">采购负责<select v-model="assignment.owner_id" required><option v-for="person in ownerOptions" :key="person.id" :value="person.id">{{ accountLabel(person) }}</option></select></label><div class="field span-2"><span>协作采购</span><div class="choice-list"><label v-for="person in collaborators" :key="person.id" class="checkbox-label"><input v-model="assignment.collaborator_ids" type="checkbox" :value="person.id">{{ accountLabel(person) }}</label></div></div></div><div class="inline-actions"><button type="button" class="btn btn-ghost" @click="showAssignment = false">取消</button><button class="btn btn-primary">保存转派</button></div></fieldset></form>
 
         <div class="drawer-tabs" role="tablist" aria-label="供应商资料">
@@ -193,17 +212,17 @@ function saveItem() {
         </div>
         <section v-if="tab === 'history'" id="history-panel" role="tabpanel" aria-labelledby="history-tab" class="tab-panel">
           <div class="panel-heading"><h3>沟通与考察</h3><button v-if="followupAllowed" class="btn btn-primary" type="button" :disabled="busy" @click="showFollowup = !showFollowup">新增跟进</button></div>
-          <form v-if="showFollowup && followupAllowed" class="inline-form followup-form" @submit.prevent="saveFollowup"><fieldset :disabled="busy"><div class="form-grid"><label class="field">沟通方式<select v-model="followup.followup_method"><option v-for="method in METHODS" :key="method">{{ method }}</option></select></label><label class="field">跟进结论<select v-model="followup.result"><option v-for="result in RESULTS" :key="result">{{ result }}</option></select></label><label class="field span-2">沟通内容 <span class="required">*</span><textarea v-model="followup.content" required maxlength="20000" rows="3" placeholder="记录考察结论、沟通要点或批示"></textarea></label><label class="field">沟通时间<input v-model="followup.followup_date" type="datetime-local"></label><label class="field">下次跟进<input v-model="followup.next_followup_at" type="date"></label><label class="field span-2">下步计划<input v-model="followup.next_plan" maxlength="500" placeholder="填写下一步安排"></label><label v-if="editable" class="field span-2">推进阶段<select v-model="followup.stage_after"><option value="">保持当前阶段</option><option v-for="value in regularStages" :key="value">{{ value }}</option></select></label></div><div class="inline-actions"><button type="button" class="btn btn-ghost" @click="showFollowup = false">取消</button><button class="btn btn-primary">保存跟进</button></div></fieldset></form>
+          <form v-if="showFollowup && followupAllowed" class="inline-form followup-form" @submit.prevent="saveFollowup"><fieldset :disabled="busy"><div class="form-grid"><label class="field">沟通方式<select v-model="followup.followup_method"><option v-for="method in options('followup_method')" :key="method.value" :value="method.value">{{ method.label }}</option></select></label><label class="field">跟进结论<select v-model="followup.result"><option v-for="result in options('followup_result')" :key="result.value" :value="result.value">{{ result.label }}</option></select></label><label class="field span-2">沟通内容 <span class="required">*</span><textarea v-model="followup.content" required maxlength="20000" rows="3" placeholder="记录考察结论、沟通要点或批示"></textarea></label><label class="field">沟通时间<input v-model="followup.followup_date" type="datetime-local"></label><label class="field">下次跟进<input v-model="followup.next_followup_at" type="date"></label><label class="field span-2">下步计划<input v-model="followup.next_plan" maxlength="500" placeholder="填写下一步安排"></label><label v-if="editable" class="field span-2">推进阶段<select v-model="followup.stage_after"><option value="">保持当前阶段</option><option v-for="value in regularStages" :key="value.code" :value="value.code">{{ value.name }}</option></select></label></div><div class="inline-actions"><button type="button" class="btn btn-ghost" @click="showFollowup = false">取消</button><button class="btn btn-primary">保存跟进</button></div></fieldset></form>
           <div v-if="!Object.hasOwn(supplier, 'followups')" class="empty-state">暂无考察记录</div>
           <div v-else-if="!supplier.followups.length" class="empty-state">暂无考察记录</div>
-          <ol v-else class="timeline"><li v-for="record in supplier.followups" :key="record.id" class="timeline-item"><div class="timeline-dot"></div><div class="timeline-card"><div class="timeline-meta"><strong>{{ record.followup_method }}</strong><span class="badge badge-neutral">{{ record.result }}</span><time>{{ formatDate(record.followup_date, true) }}</time></div><p v-if="Object.hasOwn(record, 'content')" class="timeline-content">{{ record.content }}</p><p v-else class="muted">内容未提供</p><p v-if="record.next_plan" class="timeline-next"><span>下步计划</span>{{ record.next_plan }}</p><div class="timeline-footer"><span>{{ personName(users, record.operator_id) }}</span><span v-if="record.next_followup_at">下次跟进 {{ formatDate(record.next_followup_at) }}</span><span v-if="record.stage_after">{{ record.stage_after }}</span></div></div></li></ol>
+          <ol v-else class="timeline"><li v-for="record in supplier.followups" :key="record.id" class="timeline-item"><div class="timeline-dot"></div><div class="timeline-card"><div class="timeline-meta"><strong>{{ dictName('followup_method', record.followup_method) }}</strong><span class="badge badge-neutral">{{ dictName('followup_result', record.result) }}</span><time>{{ formatDate(record.followup_date, true) }}</time></div><p v-if="Object.hasOwn(record, 'content')" class="timeline-content">{{ record.content }}</p><p v-else class="muted">内容未提供</p><p v-if="record.next_plan" class="timeline-next"><span>下步计划</span>{{ record.next_plan }}</p><div class="timeline-footer"><span>{{ personName(users, record.operator_id) }}</span><span v-if="record.next_followup_at">下次跟进 {{ formatDate(record.next_followup_at) }}</span><span v-if="record.stage_after">{{ stageName(record.stage_after) }}</span></div></div></li></ol>
         </section>
         <section v-else-if="tab === 'inventory'" id="inventory-panel" role="tabpanel" aria-labelledby="inventory-tab" class="tab-panel">
           <div class="panel-heading">
             <h3>{{ labels.tab }}</h3>
-            <button v-if="editable" type="button" class="btn btn-primary" :disabled="busy" @click="openItem()">新增{{ labels.entity }}</button>
+            <button v-if="itemsEditable" type="button" class="btn btn-primary" :disabled="busy" @click="openItem()">新增{{ labels.entity }}</button>
           </div>
-          <form v-if="itemEditor !== null && editable" class="inline-form" @submit.prevent="saveItem">
+          <form v-if="itemEditor !== null && itemsEditable" class="inline-form" @submit.prevent="saveItem">
             <h3>{{ itemEditor === 'new' ? '新增' : '编辑' }}{{ labels.entity }}</h3>
             <fieldset :disabled="busy">
               <div class="form-grid">
@@ -215,7 +234,7 @@ function saveItem() {
                 <label v-if="labels.textTiming" class="field">{{ labels.timing }}<input v-model="item.completion_time_metric" maxlength="200" placeholder="按实际标准自定义填写完成时间指标"></label>
                 <label v-else class="field">{{ labels.timing }}<input v-model="item.lead_time_days" type="number" min="1" max="36500" step="1" placeholder="留空沿用默认"></label>
                 <label class="field">{{ labels.cost }}<input v-model="item.unit_cost" type="number" min="0" step="0.01" placeholder="元"></label>
-                <label class="field span-2">供货状态<select v-model="item.status"><option v-for="status in ITEM_STATUSES" :key="status">{{ status }}</option></select></label>
+                <label class="field span-2">供货状态<select v-model="item.status"><option v-for="status in options('item_status', true)" :key="status.value" :value="status.value" :disabled="!dictItem('item_status', status.value)?.enabled">{{ status.label }}</option></select></label>
               </div>
               <div class="inline-actions">
                 <button type="button" class="btn btn-ghost" @click="itemEditor = null">取消</button>
@@ -227,7 +246,7 @@ function saveItem() {
             <table class="inventory-table">
               <thead><tr><th>{{ labels.name }}</th><th class="numeric">{{ labels.stock }}</th><th class="numeric">{{ labels.moq }}</th>
                 <th :class="{ numeric: !labels.textTiming }">{{ labels.timing }}</th>
-                <th v-if="hasCosts" class="numeric">{{ labels.cost }}</th><th>供货状态</th><th v-if="editable">操作</th></tr></thead>
+                <th v-if="hasCosts" class="numeric">{{ labels.cost }}</th><th>供货状态</th><th v-if="itemsEditable">操作</th></tr></thead>
               <tbody>
                 <tr v-for="row in supplier.items" :key="row.id">
                   <td><strong class="item-name">{{ row.item_name }}</strong><span class="cell-sub"><code :title="labels.code">{{ row.sku_code }}</code><template v-if="row.spec"> · <span :title="labels.spec">{{ row.spec }}</span></template></span></td>
@@ -236,17 +255,17 @@ function saveItem() {
                   <td v-if="labels.textTiming" class="completion-metric" :title="row.completion_time_metric">{{ row.completion_time_metric || '—' }}</td>
                   <td v-else class="numeric">{{ row.lead_time_days == null ? '—' : row.lead_time_days + ' 天' }}</td>
                   <td v-if="hasCosts" class="numeric">{{ Object.hasOwn(row, 'unit_cost') ? formatMoney(row.unit_cost) : '—' }}</td>
-                  <td><span class="status-dot-label"><i :class="['status-dot', row.status === '紧张预警' ? 'is-warning' : row.status === '暂停供货' ? 'is-danger' : 'is-success']"></i>{{ row.status }}</span></td>
-                  <td v-if="editable"><button type="button" class="btn btn-link" :disabled="busy" @click="openItem(row)">编辑</button></td>
+                  <td><span class="status-dot-label"><i :class="['status-dot', statusSemantic(row.status) === 'tight' ? 'is-warning' : statusSemantic(row.status) === 'paused' ? 'is-danger' : 'is-success']"></i>{{ dictName('item_status', row.status) }}</span></td>
+                  <td v-if="itemsEditable"><button type="button" class="btn btn-link" :disabled="busy" @click="openItem(row)">编辑</button></td>
                 </tr>
-                <tr v-if="!supplier.items?.length"><td :colspan="5 + Number(hasCosts) + Number(editable)" class="empty-state">暂无{{ labels.entity }}</td></tr>
+                <tr v-if="!supplier.items?.length"><td :colspan="5 + Number(hasCosts) + Number(itemsEditable)" class="empty-state">暂无{{ labels.entity }}</td></tr>
               </tbody>
             </table>
           </div>
         </section>
         <section v-else-if="attachmentsAllowed" id="attachments-panel" role="tabpanel" aria-labelledby="attachments-tab" class="tab-panel">
           <div v-if="attachmentFailed" class="notice notice-warning" role="status">{{ PARTIAL_UPLOAD_MESSAGE }}</div>
-          <SupplierAttachments :supplier-id="supplierId" :api="api" :editable="editable" :users="users"
+          <SupplierAttachments :supplier-id="supplierId" :api="api" :editable="attachmentsEditable" :users="users"
             @uploaded="complete => emit('attachments-uploaded', supplierId, complete)" />
         </section>
       </template>

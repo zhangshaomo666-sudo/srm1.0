@@ -178,18 +178,56 @@ def test_search_filters_are_encoded_and_sent_without_widening_scope(live_srm):
 
 def test_v2_cli_multiselect_and_pool_filters(live_srm):
     url = live_srm["url"]
+    schema = success(run_cli(["get-schema"], url=url, user="EMP008"))
+    qual_names = {entry["code"]: entry["name"] for entry in schema["dictionaries"] if entry["dict_type"] == "qualification_status"}
+    item_status_names = {entry["code"]: entry["name"] for entry in schema["dictionaries"] if entry["dict_type"] == "item_status"}
     rows = success(run_cli(["search-suppliers", "--pool", "admission", "--type", "原材料,硬件设备",
                             "--stage", "资质初审", "--stage", "打样评测", "--qualification-status", "valid,expiring",
                             "--all"], url=url, user="EMP011"))["items"]
     assert rows and {row["supplier_type"] for row in rows} <= {"原材料", "硬件设备"}
     assert {row["stage"] for row in rows} <= {"资质初审", "打样评测"}
     assert {row["qualification_status"] for row in rows} <= {"valid", "expiring"}
+    assert all(row["qualification_status_label"] == qual_names[row["qualification_status"]] for row in rows)
+    # Default read-only EMP008 also receives public *_label fields without leaking internal fields
+    readonly_rows = success(run_cli(["search-suppliers", "--page-size", "5"], url=url, user="EMP008"))["items"]
+    assert readonly_rows and all(
+        row["qualification_status_label"] == qual_names[row["qualification_status"]]
+        and "source_channel_label" not in row and "department_label" not in row
+        for row in readonly_rows
+    )
     items = success(run_cli(["check-inventory", "--sku", "SKU-A100", "--pool", "qualified",
                              "--item-status", "正常供货,紧张预警", "--all"], url=url, user="EMP011"))["items"]
-    assert items and all(row["stage"] == "合格准入" and row["status"] != "暂停供货" for row in items)
-    before = len(live_srm["requests"])
-    assert run_cli(["search-suppliers", "--stage", "初次寻源"], url=url).returncode == 2
-    assert len(live_srm["requests"]) == before
+    assert items and all(
+        row["stage"] == "合格准入"
+        and row["status"] != "暂停供货"
+        and row["status_label"] == item_status_names[row["status"]]
+        and row["qualification_status_label"] == qual_names[row["qualification_status"]]
+        for row in items
+    )
+    summary_data = success(run_cli(["get-supplier-summary", "--dimension", "type"], url=url, user="EMP003"))
+    assert summary_data["labels"]["qualification_status"] == qual_names
+    failure(run_cli(["search-suppliers", "--stage", "初次寻源"], url=url), status=422)
+
+
+def test_cli_aligns_with_installed_general_schema(live_srm):
+    from backend.core.product import read_template
+    from backend.core.template_install import install_template
+
+    template = read_template(ROOT / "templates" / "general_srm.yaml")
+    install_template(live_srm["app"].state.engine, template)
+    url = live_srm["url"]
+    schema = success(run_cli(["get-schema"], url=url))
+    assert schema["template_code"] == "general_srm"
+    assert schema["role_policy"]["code"] == "company_leader"
+    assert not schema["features"]["enable_inventory_ledger"]
+    rows = success(run_cli(["search-suppliers", "--stage", "资质初审,打样评测", "--pool", "admission"], url=url))
+    assert rows["total"] > 0 and {row["stage"] for row in rows["items"]} <= {"资质初审", "打样评测"}
+    row = success(run_cli(["create-supplier", "--name", "通用产品验收企业", "--type", "产品采购", "--contact-name", "丁宁",
+                           "--contact-info", "v3-skill-general@example.invalid", "--source-channel", "内部推荐",
+                           "--extra-fields", '{"vendor_ref":"EXT-101"}', "--confirm"], url=url))
+    assert row["stage"] == "资质初审" and row["extra_fields"] == {"vendor_ref": "EXT-101"}
+    failure(run_cli(["update-supplier-stage", "--supplier-id", str(row["id"]), "--stage", "冻结停用"], url=url), status=403)
+    assert success(run_cli(["audit-logs"], url=url))["total"] > 0
 
 
 def test_search_all_shares_supplier_catalog_with_sensitive_scope(live_srm):
@@ -290,10 +328,16 @@ def test_sales_cli_writes_remain_denied(live_srm, args):
     ["add-supplier-followup", "--supplier-id", "1", "--method", "电话", "--content", "绕过", "--result", "持续洽谈", "--stage-after", "冻结停用"],
     ["delete-supplier", "--supplier-id", "1"],
 ])
-def test_unsafe_commands_are_rejected_before_http(live_srm, args):
+def test_unsafe_commands_keep_server_freeze_gate_and_no_delete(live_srm, args):
     result = run_cli(args, url=live_srm["url"])
-    assert result.returncode == 2
-    assert not live_srm["requests"]
+    if args[0] == "delete-supplier":
+        assert result.returncode == 2
+        assert not live_srm["requests"]
+    else:
+        failure(result, status=403)
+        assert [request["method"] for request in live_srm["requests"]] == ["POST"]
+        with live_srm["app"].state.session_factory() as session:
+            assert not session.scalars(business_audits()).all()
 
 
 def test_global_option_precedence_before_and_after_subcommand(live_srm):
@@ -457,8 +501,9 @@ def test_audit_logs_requires_switch_token_before_request(live_srm):
     ("EMP010", {"procurement", "procurement_other", "other"}),
 ])
 def test_audit_logs_scopes_filters_before_pagination_and_summarizes_diff(live_srm, user, visible_departments):
+    from backend.core.clock import business_day_utc_bounds, business_today
     url = live_srm["url"]
-    today = datetime.now(UTC).replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
+    today, _ = business_day_utc_bounds(business_today(), business_today())
     diff = {"contact_info": {"before": "audit-private@example.invalid", "after": "audit-changed@example.invalid"},
             "payment_terms": {"before": "private-terms", "after": "changed-terms"},
             "unit_cost": {"before": "private-cost", "after": "changed-cost"},

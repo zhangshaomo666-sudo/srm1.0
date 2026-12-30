@@ -122,6 +122,11 @@ def backfill_service_categories(session):
 
 def seed_database(session: Session, *, base_date: date | None = None) -> None:
     """Add v2 fixtures without overwriting existing suppliers or audit history."""
+    from backend.core.product import installed_product
+    product = installed_product(session)
+    if (product.template_code != "ai_solution" or not set(Stage) <= {stage.code for stage in product.stages}
+            or not set(SupplierType) <= product.codes("category")):
+        raise ValueError("AI 公司种子只能用于兼容的 ai_solution 模板")
     today = base_date or date.today()
     now = datetime.combine(today, time(8, 0))
     users = initialize_people(session)

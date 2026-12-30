@@ -6,23 +6,14 @@ from typing import Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from backend.models.enums import (
-    FollowupMethod,
-    FollowupResult,
-    Grade,
-    ItemStatus,
-    SourceChannel,
-    Stage,
-    SupplierType,
-)
-
-
 PositiveId = Annotated[int, Field(strict=True, gt=0, le=9223372036854775807)]
 PositiveDays = Annotated[int, Field(strict=True, gt=0, le=36500)]
 Stock = Annotated[int, Field(strict=True, ge=0, le=9223372036854775807)]
 Money = Annotated[Decimal, Field(ge=0, max_digits=16, decimal_places=2, allow_inf_nan=False)]
 Name = Annotated[str, Field(min_length=1, max_length=200)]
 SubCategory = Annotated[str, Field(min_length=1, max_length=100)]
+Vocabulary = Annotated[str, Field(min_length=1, max_length=100)]
+ExtraFields = Annotated[dict[str, Any], Field(max_length=32)]
 CompletionMetric = Annotated[str, Field(max_length=200)]
 Sku = Annotated[str, Field(min_length=5, max_length=60, pattern=r"^SKU-[A-Z0-9][A-Z0-9-]*$")]
 
@@ -34,15 +25,15 @@ class WriteModel(BaseModel):
 class SupplierCreate(WriteModel):
     supplier_code: Annotated[str, Field(pattern=r"^SUP-\d{4}-\d{4}$")] | None = None
     supplier_name: Name
-    supplier_type: SupplierType
+    supplier_type: Vocabulary
     sub_category: SubCategory | None = None
-    grade: Grade = Grade("待评估")
-    stage: Stage = Stage.QUALIFICATION_REVIEW
+    grade: Vocabulary | None = None
+    stage: Vocabulary | None = None
     contact_name: Annotated[str, Field(min_length=1, max_length=100)]
     contact_info: Annotated[str, Field(min_length=1, max_length=200)]
     owner_id: PositiveId | None = None
     collaborator_ids: list[PositiveId] = Field(default_factory=list, max_length=100)
-    source_channel: SourceChannel
+    source_channel: Vocabulary
     lead_time_days: PositiveDays | None = None
     payment_terms: Annotated[str, Field(max_length=300)] | None = None
     estimated_annual_amount: Money | None = None
@@ -52,6 +43,7 @@ class SupplierCreate(WriteModel):
     support_assignee_id: PositiveId | None = None
     next_followup_at: date | None = None
     remark: Annotated[str, Field(max_length=10000)] | None = None
+    extra_fields: ExtraFields = Field(default_factory=dict)
 
     @field_validator("collaborator_ids")
     @classmethod
@@ -69,13 +61,13 @@ class SupplierCreate(WriteModel):
 
 class SupplierUpdate(WriteModel):
     supplier_name: Name | None = None
-    supplier_type: SupplierType | None = None
+    supplier_type: Vocabulary | None = None
     sub_category: SubCategory | None = None
-    grade: Grade | None = None
-    stage: Stage | None = None
+    grade: Vocabulary | None = None
+    stage: Vocabulary | None = None
     contact_name: Annotated[str, Field(min_length=1, max_length=100)] | None = None
     contact_info: Annotated[str, Field(min_length=1, max_length=200)] | None = None
-    source_channel: SourceChannel | None = None
+    source_channel: Vocabulary | None = None
     lead_time_days: PositiveDays | None = None
     payment_terms: Annotated[str, Field(max_length=300)] | None = None
     estimated_annual_amount: Money | None = None
@@ -85,6 +77,7 @@ class SupplierUpdate(WriteModel):
     support_assignee_id: PositiveId | None = None
     next_followup_at: date | None = None
     remark: Annotated[str, Field(max_length=10000)] | None = None
+    extra_fields: ExtraFields = Field(default_factory=dict)
 
     @model_validator(mode="before")
     @classmethod
@@ -99,7 +92,17 @@ class SupplierUpdate(WriteModel):
 
 
 class StageChange(WriteModel):
-    stage: Stage
+    stage: Vocabulary
+
+
+class SubCategoryStatusChange(WriteModel):
+    enabled: Annotated[bool, Field(strict=True)]
+
+
+class SubCategoryMigrate(WriteModel):
+    parent_code: Vocabulary
+    source_code: SubCategory
+    target_code: SubCategory
 
 
 class AssignmentChange(WriteModel):
@@ -116,12 +119,12 @@ class AssignmentChange(WriteModel):
 
 class FollowupCreate(WriteModel):
     followup_date: datetime = Field(default_factory=lambda: datetime.now(UTC).replace(tzinfo=None))
-    followup_method: FollowupMethod
+    followup_method: Vocabulary
     content: Annotated[str, Field(min_length=1, max_length=20000)]
-    result: FollowupResult
+    result: Vocabulary
     next_plan: Annotated[str, Field(max_length=500)] | None = None
     next_followup_at: date | None = None
-    stage_after: Stage | None = None
+    stage_after: Vocabulary | None = None
 
     @field_validator("followup_date")
     @classmethod
@@ -140,7 +143,7 @@ class ItemCreate(WriteModel):
     lead_time_days: PositiveDays | None = None
     unit_cost: Money | None = None
     completion_time_metric: CompletionMetric | None = None
-    status: ItemStatus = ItemStatus("正常供货")
+    status: Vocabulary | None = None
 
 
 class ItemUpdate(WriteModel):
@@ -152,7 +155,7 @@ class ItemUpdate(WriteModel):
     lead_time_days: PositiveDays | None = None
     unit_cost: Money | None = None
     completion_time_metric: CompletionMetric | None = None
-    status: ItemStatus | None = None
+    status: Vocabulary | None = None
 
     @model_validator(mode="before")
     @classmethod

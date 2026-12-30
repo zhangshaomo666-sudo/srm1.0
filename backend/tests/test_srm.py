@@ -1220,3 +1220,176 @@ def test_read_only_roles_are_denied_before_write_body_validation(client, user, m
         response = getattr(client, method)(path, headers=headers(user), json=payload)
         assert response.status_code == (422 if user == 10 and path.endswith("/followups") else 403), (path, payload, response.text)
 
+
+def test_sub_category_options_links_parents_tracks_custom_refs_and_scopes(client):
+    # Initial response includes enabled presets under 服务外包 with Cache-Control: no-store
+    resp = client.get("/api/suppliers/sub-category-options", headers=headers(3))
+    assert resp.status_code == 200
+    assert resp.headers.get("cache-control") == "no-store"
+    items = resp.json()["items"]
+    presets = [item for item in items if item["source"] == "preset"]
+    assert len(presets) == 6
+    assert all(item["parent_code"] == "服务外包" for item in presets)
+
+    # Create a supplier in admission pool with custom sub_category "zsm" and another custom "临时外包项"
+    created_zsm = client.post("/api/suppliers", headers=headers(3), json={
+        "supplier_name": "ZSM测试服务商", "supplier_type": "服务外包", "sub_category": "zsm",
+        "contact_name": "赵敏", "contact_info": "zsm-test@example.invalid", "source_channel": "主动寻源",
+        "stage": "资质初审",
+    })
+    assert created_zsm.status_code == 201, created_zsm.text
+    zsm_id = created_zsm.json()["id"]
+
+    created_tmp = client.post("/api/suppliers", headers=headers(3), json={
+        "supplier_name": "临时自定义服务商", "supplier_type": "服务外包", "sub_category": "临时外包项",
+        "contact_name": "钱进", "contact_info": "tmp-sub@example.invalid", "source_channel": "主动寻源",
+        "stage": "合格准入",
+    })
+    assert created_tmp.status_code == 201, created_tmp.text
+    tmp_id = created_tmp.json()["id"]
+
+    leader_items = get_ok(client, "/api/suppliers/sub-category-options", user=3)["items"]
+    zsm_entry = next(item for item in leader_items if item["code"] == "zsm")
+    assert zsm_entry["parent_code"] == "服务外包" and zsm_entry["source"] == "custom" and zsm_entry["reference_count"] == 1
+    tmp_entry = next(item for item in leader_items if item["code"] == "临时外包项")
+    assert tmp_entry["parent_code"] == "服务外包" and tmp_entry["source"] == "custom" and tmp_entry["reference_count"] == 1
+
+    # system_admin (stage_gated: qualified/risk) sees 临时外包项 (合格准入) but NOT zsm (资质初审)
+    admin_codes = {item["code"] for item in get_ok(client, "/api/suppliers/sub-category-options", user=10)["items"]}
+    assert "临时外包项" in admin_codes and "zsm" not in admin_codes
+
+    # Updating zsm -> 法务外包 drops zsm immediately (0 references left)
+    patched = client.patch(f"/api/suppliers/{zsm_id}", headers=headers(3), json={"sub_category": "法务外包"})
+    assert patched.status_code == 200, patched.text
+    after_items = get_ok(client, "/api/suppliers/sub-category-options", user=3)["items"]
+    assert all(item["code"] != "zsm" for item in after_items)
+    assert any(item["code"] == "临时外包项" for item in after_items)
+
+    # Updating 临时外包项 -> 知识产权 drops 临时外包项 immediately
+    patched_tmp = client.patch(f"/api/suppliers/{tmp_id}", headers=headers(3), json={"sub_category": "知识产权"})
+    assert patched_tmp.status_code == 200, patched_tmp.text
+    final_items = get_ok(client, "/api/suppliers/sub-category-options", user=3)["items"]
+    assert all(item["code"] != "临时外包项" for item in final_items)
+
+
+def test_sub_category_validation_trims_rejects_empty_duplicates_and_disabled_presets(client):
+    # Whitespace-only sub_category is rejected with 422
+    blank = client.post("/api/suppliers", headers=headers(3), json={
+        "supplier_name": "空白二级分类服务商", "supplier_type": "服务外包", "sub_category": "   ",
+        "contact_name": "李四", "contact_info": "blank-sub@example.invalid", "source_channel": "主动寻源",
+    })
+    assert blank.status_code == 422, blank.text
+
+    # Trims leading/trailing whitespace on valid custom sub_category
+    trimmed = client.post("/api/suppliers", headers=headers(3), json={
+        "supplier_name": "去空格自定义服务商", "supplier_type": "服务外包", "sub_category": "  专项外包  ",
+        "contact_name": "王五", "contact_info": "trim-sub@example.invalid", "source_channel": "主动寻源",
+    })
+    assert trimmed.status_code == 201, trimmed.text
+    assert trimmed.json()["sub_category"] == "专项外包"
+
+    # Case-insensitive duplicate against same-category preset (IT外包 vs it外包) is rejected
+    dup = client.post("/api/suppliers", headers=headers(3), json={
+        "supplier_name": "重名预设服务商", "supplier_type": "服务外包", "sub_category": "it外包",
+        "contact_name": "赵六", "contact_info": "dup-preset@example.invalid", "source_channel": "主动寻源",
+    })
+    assert dup.status_code == 422, dup.text
+    assert "重名" in dup.text
+
+    # Create a supplier using preset 咨询服务, then disable 咨询服务
+    existing = client.post("/api/suppliers", headers=headers(3), json={
+        "supplier_name": "历史停用预设服务商", "supplier_type": "服务外包", "sub_category": "咨询服务",
+        "contact_name": "孙七", "contact_info": "hist-preset@example.invalid", "source_channel": "主动寻源",
+    })
+    assert existing.status_code == 201, existing.text
+    existing_id = existing.json()["id"]
+
+    disabled = client.patch("/api/admin/sub-categories/咨询服务/status", headers=headers(3), json={"enabled": False})
+    assert disabled.status_code == 200, disabled.text
+    assert disabled.json()["enabled"] is False
+
+    # Newly creating with a disabled preset is rejected
+    new_disabled = client.post("/api/suppliers", headers=headers(3), json={
+        "supplier_name": "新选停用预设服务商", "supplier_type": "服务外包", "sub_category": "咨询服务",
+        "contact_name": "周八", "contact_info": "new-disabled@example.invalid", "source_channel": "主动寻源",
+    })
+    assert new_disabled.status_code == 422, new_disabled.text
+
+    # Editing an existing supplier that already holds the disabled preset preserves it cleanly
+    kept = client.patch(f"/api/suppliers/{existing_id}", headers=headers(3), json={
+        "sub_category": "咨询服务", "remark": "保留历史停用预设",
+    })
+    assert kept.status_code == 200, kept.text
+    assert kept.json()["sub_category"] == "咨询服务"
+
+
+def test_admin_sub_categories_rbac_toggle_and_migration_audit(client):
+    # Only company_leader on web can access admin sub-category endpoints
+    for user, source in ((3, "ai_skill"), (4, "web"), (8, "web"), (10, "web")):
+        assert client.get("/api/admin/sub-categories", headers=headers(user, source)).status_code == 403
+        assert client.patch("/api/admin/sub-categories/法务外包/status", headers=headers(user, source),
+                            json={"enabled": False}).status_code == 403
+        assert client.post("/api/admin/sub-categories/migrate", headers=headers(user, source),
+                           json={"parent_code": "服务外包", "source_code": "zsm", "target_code": "法务外包"}).status_code == 403
+
+    # Create two suppliers across different pools with custom sub_category "zsm"
+    s1 = client.post("/api/suppliers", headers=headers(3), json={
+        "supplier_name": "迁移样本一", "supplier_type": "服务外包", "sub_category": "zsm",
+        "contact_name": "甲", "contact_info": "mig1@example.invalid", "source_channel": "主动寻源",
+        "stage": "资质初审",
+    })
+    s2 = client.post("/api/suppliers", headers=headers(3), json={
+        "supplier_name": "迁移样本二", "supplier_type": "服务外包", "sub_category": "zsm",
+        "contact_name": "乙", "contact_info": "mig2@example.invalid", "source_channel": "主动寻源",
+        "stage": "合格准入",
+    })
+    assert s1.status_code == 201 and s2.status_code == 201
+    s1_id, s2_id = s1.json()["id"], s2.json()["id"]
+
+    listing = get_ok(client, "/api/admin/sub-categories", user=3)
+    zsm_row = next(item for item in listing["items"] if item["code"] == "zsm")
+    assert zsm_row["source"] == "custom" and zsm_row["parent_code"] == "服务外包" and zsm_row["reference_count"] == 2
+
+    # Soft-disable preset 咨询服务 and verify sub-category-options hides it and audit log records it
+    toggle_off = client.patch("/api/admin/sub-categories/咨询服务/status", headers=headers(3), json={"enabled": False})
+    assert toggle_off.status_code == 200 and toggle_off.json()["enabled"] is False
+    filter_codes = {item["code"] for item in get_ok(client, "/api/suppliers/sub-category-options", user=3)["items"]}
+    assert "咨询服务" not in filter_codes
+
+    # Cannot migrate custom item into a disabled preset, nor migrate a preset itself
+    bad_target = client.post("/api/admin/sub-categories/migrate", headers=headers(3), json={
+        "parent_code": "服务外包", "source_code": "zsm", "target_code": "咨询服务",
+    })
+    assert bad_target.status_code == 422, bad_target.text
+    bad_source = client.post("/api/admin/sub-categories/migrate", headers=headers(3), json={
+        "parent_code": "服务外包", "source_code": "法务外包", "target_code": "知识产权",
+    })
+    assert bad_source.status_code == 422, bad_source.text
+
+    # Migrate zsm -> 法务外包 in one transaction across all pools/stages
+    migrated = client.post("/api/admin/sub-categories/migrate", headers=headers(3), json={
+        "parent_code": "服务外包", "source_code": "zsm", "target_code": "法务外包",
+    })
+    assert migrated.status_code == 200, migrated.text
+    body = migrated.json()
+    assert body["affected_count"] == 2 and set(body["affected_supplier_ids"]) == {s1_id, s2_id}
+
+    # Both suppliers now hold 法务外包 and zsm disappeared from both admin list and filter options
+    assert get_ok(client, f"/api/suppliers/{s1_id}", user=3)["sub_category"] == "法务外包"
+    assert get_ok(client, f"/api/suppliers/{s2_id}", user=3)["sub_category"] == "法务外包"
+    assert all(item["code"] != "zsm" for item in get_ok(client, "/api/admin/sub-categories", user=3)["items"])
+    assert all(item["code"] != "zsm" for item in get_ok(client, "/api/suppliers/sub-category-options", user=3)["items"])
+
+    # Verify audit logs captured both toggle_sub_category and migrate_sub_category
+    with client.app.state.session_factory() as session:
+        toggle_log = session.scalar(select(AuditLog).where(AuditLog.action == "toggle_sub_category").order_by(AuditLog.id.desc()))
+        migrate_log = session.scalar(select(AuditLog).where(AuditLog.action == "migrate_sub_category").order_by(AuditLog.id.desc()))
+        assert toggle_log is not None and toggle_log.user_id == 3
+        assert toggle_log.changes_json["sub_category"]["after"] == "咨询服务"
+        assert toggle_log.changes_json["enabled"] == {"before": True, "after": False}
+        assert migrate_log is not None and migrate_log.user_id == 3
+        assert migrate_log.changes_json["sub_category"] == {"before": "zsm", "after": "法务外包"}
+        assert migrate_log.changes_json["affected_count"] == {"before": 0, "after": 2}
+        assert set(migrate_log.changes_json["affected_supplier_ids"]["after"]) == {s1_id, s2_id}
+
+
